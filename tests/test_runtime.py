@@ -512,18 +512,24 @@ class BridgeDiagnosticsTests(unittest.TestCase):
 
     def test_total_budget_interrupts_an_inflight_read_without_granting_a_new_stage_timeout(self):
         pending = []
+        reads = []
         def slow_doh(host, *, attempt):
             a, b = runtime.socket.socketpair()
-            with a, b, attempt.monitor(a):
+            # On Windows, a timed recv waits for readability on the socket.
+            # Observe the timer's shutdown via a peer FIN there. On macOS,
+            # exercise same-socket interruption as used by the VPN bridge.
+            monitored = b if os.name == "nt" else a
+            with a, b, attempt.monitor(monitored):
                 pending.extend(self.trace.snapshot("admin"))
                 a.settimeout(2)  # The shared budget must interrupt sooner.
-                self.assertEqual(a.recv(1), b"")
+                reads.append(a.recv(1))
                 raise OSError("private socket detail")
         start = runtime.time.monotonic()
         # The bridge reserves 2s for the client TLS and response.
         node = runtime.vpn_probe_node(self.node, "admin", start + 2.2)
         self.request(node, resolve=slow_doh)
         self.assertLess(runtime.time.monotonic() - start, 1.5)
+        self.assertEqual(reads, [b""])
         self.assertEqual(pending[-1]["result"], "pending")
         self.assertTrue(runtime.valid_bridge_trace(pending))
         self.assertEqual(self.trace.snapshot("admin")[-1]["result"], "timeout")
