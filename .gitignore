@@ -1,0 +1,11 @@
+nodes.json
+.care-node-*
+.nodes.json.import-lock/
+sing-box-runtime.json
+*.runtime.json
+logs/
+backups/
+bin/
+.DS_Store
+__pycache__/
+*.py[cod]

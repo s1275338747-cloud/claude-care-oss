@@ -1,0 +1,57 @@
+name: Offline regression tests
+on: [push, pull_request]
+permissions:
+  contents: read
+
+jobs:
+  test:
+    env:
+      PYTHONUTF8: '1'
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [macos-15, ubuntu-latest, windows-latest]
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.9'
+      - name: Install pinned CLI in the disposable workspace
+        shell: python {0}
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          import hashlib, io, json, os, platform, tarfile, urllib.request, zipfile
+          from pathlib import Path
+          from subprocess import check_output
+          version = "1.12.12"
+          host = platform.system().lower()
+          arch = {"arm64": "arm64", "aarch64": "arm64", "x86_64": "amd64", "amd64": "amd64"}[platform.machine().lower()]
+          win = host == "windows"
+          stem = f"sing-box-{version}-{host}-{arch}"
+          archive = stem + (".zip" if win else ".tar.gz")
+          meta = json.loads(check_output(["gh", "api", f"repos/SagerNet/sing-box/releases/tags/v{version}"]))
+          asset = next(a for a in meta["assets"] if a["name"] == archive)
+          with urllib.request.urlopen(asset["browser_download_url"], timeout=90) as response:
+              blob = response.read()
+          if asset["digest"] != "sha256:" + hashlib.sha256(blob).hexdigest():
+              raise ValueError("release digest mismatch")
+          binary = "sing-box.exe" if win else "sing-box"
+          member = stem + "/" + binary
+          if win:
+              with zipfile.ZipFile(io.BytesIO(blob)) as src:
+                  payload = src.read(member)
+          else:
+              with tarfile.open(fileobj=io.BytesIO(blob), mode="r:gz") as src:
+                  payload = src.extractfile(member).read()
+          target = Path("bin") / binary
+          target.parent.mkdir(exist_ok=True)
+          target.write_bytes(payload)
+          target.chmod(0o755)
+      - name: Test policy, transactions and diagnostics
+        run: python -m unittest discover tests -v
+      - name: Validate Finder launchers
+        if: runner.os != 'Windows'
+        shell: bash
+        run: for launcher in macos/*.command; do bash -n "$launcher" || exit 1; done

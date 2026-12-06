@@ -1,0 +1,15 @@
+{
+  "_说明": "复制为 nodes.json。active 指向 outbounds 中唯一的 tag。只需填写选中的节点，也可以删除未用的示例。示例地址使用保留域名。",
+  "active": "my-socks",
+  "_环境": "可选。填写自己期望的 IANA 时区与语言标签，供 check 对照；留空表示未知。",
+  "expected_timezone": "",
+  "expected_language": "",
+  "_协议": "SOCKS5 和 HTTP 可删去不需要的认证字段。VLESS、Trojan 的 TLS 名称、传输和凭证须与服务端一致。只使用有权访问的节点。",
+  "outbounds": [
+    {"type":"socks", "tag":"my-socks", "server":"socks.example.invalid", "server_port":1080, "version":"5", "username":"YOUR_USER", "password":"YOUR_PASSWORD"},
+    {"type":"http", "tag":"my-http", "server":"http.example.invalid", "server_port":443, "username":"YOUR_USER", "password":"YOUR_PASSWORD", "tls":{"enabled":true,"server_name":"http.example.invalid"}},
+    {"type":"vless", "tag":"my-vless", "server":"vless.example.invalid", "server_port":443, "uuid":"00000000-0000-4000-8000-000000000001", "tls":{"enabled":true,"server_name":"vless.example.invalid"}},
+    {"type":"trojan", "tag":"my-trojan", "server":"trojan.example.invalid", "server_port":443, "password":"YOUR_PASSWORD", "tls":{"enabled":true,"server_name":"trojan.example.invalid"}},
+    {"type":"shadowsocks", "tag":"my-ss", "server":"ss.example.invalid", "server_port":8388, "method":"aes-256-gcm", "password":"YOUR_PASSWORD"}
+  ]
+}

@@ -1,0 +1,885 @@
+"""Runtime discovery and CLI integration, with no live system changes."""
+
+import contextlib
+import io
+import json
+import os
+from pathlib import Path
+import platform
+import sys
+import tempfile
+import unittest
+from unittest.mock import patch
+
+ROOT = Path(__file__).resolve().parent.parent
+sys.path.insert(0, str(ROOT / "core"))
+import runtime
+import runner
+
+
+class RuntimeTests(unittest.TestCase):
+    def test_minimum_python(self):
+        with self.assertRaisesRegex(ValueError, "3.9"):
+            runtime.require_python((3, 8, 9))
+        runtime.require_python((3, 9))
+
+    def test_discovery_priority_and_unicode(self):
+        with tempfile.TemporaryDirectory(prefix="测试 space ") as temp:
+            root = Path(temp)
+            app = root / "bin" / "sing-box.exe"
+            system_path = root / "系统 工具" / app.name
+            fixed = root / "本地" / "Microsoft/WinGet/Links" / app.name
+            env = {"PATH": str(system_path.parent), "LOCALAPPDATA": str(root / "本地")}
+            for p in (fixed, system_path, app):
+                p.parent.mkdir(parents=True, exist_ok=True)
+                p.write_bytes(b"fixture")
+                p.chmod(0o755)
+                self.assertEqual(runtime.find_sing_box(root, "Windows", env), p.resolve())
+
+    def test_darwin_priority(self):
+        root = Path.cwd()
+        self.assertEqual(list(runtime.candidates(root, "Darwin", {"PATH":str(root / "system path")})),
+                         [root / "bin/sing-box", root / "system path/sing-box",
+                          Path("/opt/homebrew/bin/sing-box"), Path("/usr/local/bin/sing-box")])
+
+    def test_missing_dependency_install_command(self):
+        with patch.object(runtime, "candidates", return_value=[]):
+            for host, hint in (("Darwin", "brew install sing-box"), ("Windows", "winget install SagerNet.sing-box")):
+                with self.assertRaisesRegex(ValueError, hint):
+                    runtime.find_sing_box(system=host)
+
+    def test_native_windows_arch(self):
+        with patch.object(platform, "system", return_value="Windows"), \
+             patch.object(platform, "machine", return_value="AMD64"), \
+             patch.dict(os.environ, {"PROCESSOR_ARCHITEW6432":"ARM64"}):
+            env = runtime.describe()
+            self.assertEqual(env["architecture"], "arm64")
+            self.assertEqual(env["interpreter_architecture"], "x64")
+
+    def test_syntax_check_other_process_can_open_path(self):
+        def read_back(args, **kw):
+            self.assertEqual(args[1:3], ["check", "-c"])
+            self.assertEqual(json.loads(Path(args[3]).read_text()), {"test": 1})
+            return runner.subprocess.CompletedProcess(args, 0)
+        with tempfile.TemporaryDirectory(prefix="含 空格") as d, \
+             patch.object(runner.subprocess, "run", side_effect=read_back):
+            runner.syntax_check("sing-box", {"test":1}, d)
+            self.assertEqual(list(Path(d).iterdir()), [])
+
+    def test_cli_routes_optimize_without_node_or_binary(self):
+        import optimizer
+        with patch.object(sys, "argv", ["runner.py", "optimize", "--dry-run"]), \
+             patch.object(platform, "system", return_value="Windows"), \
+             patch.object(optimizer, "optimize", return_value=0) as opt:
+            self.assertEqual(runner.main(), 0)
+            opt.assert_called_once_with(dry_run=True)
+
+    def test_cli_help_exposes_six_public_commands(self):
+        with patch.object(sys, "argv", ["runner.py", "--help"]), contextlib.redirect_stdout(io.StringIO()) as output, \
+             self.assertRaises(SystemExit):
+            runner.main()
+        for command in ("check", "optimize", "rollback", "start", "verify", "stop"):
+            self.assertIn(command, output.getvalue())
+
+
+class WindowsBackendTests(unittest.TestCase):
+    """Synthetic Ethernet/ETW samples only; system queries and sockets stay mocked."""
+
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory(prefix="Windows 网络 ")
+        self.addCleanup(tmp.cleanup)
+        self.dir = Path(tmp.name)
+        self.etl = self.dir / "sample.etl"
+        self.etl.touch()
+
+    @staticmethod
+    def frame(port, proto=6, v6=False, vlan=False, extension=False):
+        import ipaddress
+        import struct
+        src = "2001:db8::9" if v6 else "192.0.2.9"
+        dst = ("2001:db8::3" if v6 else "192.0.2.3") if port != 853 else runner.cfg.DOH_IP
+        addresses = ipaddress.ip_address(src).packed + ipaddress.ip_address(dst).packed
+        transport = struct.pack("!HH", 49152, port) + (b"\0" * (16 if proto == 6 else 4))
+        if v6:
+            ext = bytes((proto, 0)) + bytes(6) if extension else b""
+            header = struct.pack("!IHBB", 6 << 28, len(transport) + len(ext),
+                                 60 if extension else proto, 64) + addresses + ext
+        else:
+            header = struct.pack("!BBHHHBBH", 0x45, 0, 20 + len(transport), 1, 0,
+                                 64, proto, 0) + addresses
+        ethertype = b"\x86\xdd" if v6 else b"\x08\x00"
+        return bytes(12) + (b"\x81\x00\x00\x01" if vlan else b"") + ethertype + header + transport
+
+    def test_windows_dual_stack_frame_classification(self):
+        for v6 in (False, True):
+            with self.subTest(v6=v6):
+                src, dst = ("2001:db8::9","2001:db8::3") if v6 else ("192.0.2.9","192.0.2.3")
+                frame = self.frame(443, v6=v6, vlan=True, extension=v6)
+                owners = {(src, 49152, dst, 443):"claude"}
+                self.assertEqual(runner.win_wire_packet(frame, owners), "claude")
+                self.assertEqual(runner.win_wire_packet(frame, {}), "https")
+                self.assertEqual(runner.win_wire_packet(self.frame(53, proto=17, v6=v6)), "dns")
+        self.assertEqual(runner.win_wire_packet(self.frame(853)), "control")
+        for unclear in (b"", bytes(14), self.frame(443)[:24]):
+            with self.assertRaises(ValueError):
+                runner.win_wire_packet(unclear)
+
+    def test_windows_packet_evidence_leaks_unknowns_and_control(self):
+        import base64
+        flags = 0x1c0000001
+        def event(frame, mask=flags):
+            return f"3 3 {mask} " + base64.b64encode(frame).decode("ascii")
+        control = event(self.frame(853))
+        https = event(self.frame(443))
+        key = ("192.0.2.9", 49152, "192.0.2.3", 443)
+        for sample, owners, reason in (
+            (https, {key:"claude"}, "Claude"), (https, {}, "Claude"),
+            (event(self.frame(53, proto=17)), {}, "UDP 53"),
+            (event(self.frame(80), mask=1), {}, "未知"), ("", {}, "物理对照")
+        ):
+            if sample:
+                sample = control + "\n" + sample
+            with self.subTest(reason=reason), patch.object(runner, "win_query", return_value=sample):
+                with self.assertRaisesRegex((ValueError, RuntimeError), reason):
+                    runner.win_read_capture({"CARE_ETL":str(self.etl)}, {3}, owners)
+        with patch.object(runner, "win_query", return_value=control + "\n" + https):
+            self.assertEqual(runner.win_read_capture({"CARE_ETL":str(self.etl)}, {3}, {key:"other"}), 2)
+
+    def test_windows_ownership_requires_stable_socket_and_process(self):
+        processes = [
+            {"ProcessId":38,"ParentProcessId":4,"Name":"Claude.exe","born":100},
+            {"ProcessId":41,"ParentProcessId":38,"Name":"child.exe","born":110},
+        ]
+        row = {"LocalAddress":"::ffff:192.0.2.9","RemoteAddress":"192.0.2.3","LocalPort":49152,
+               "RemotePort":443,"OwningProcess":41,"born":120}
+        def snapshot():
+            data = json.dumps({"process":processes, "tcp":[row]})
+            with patch.object(runner, "win_query", return_value=data):
+                return runner.win_tcp_owners()
+        key = ("192.0.2.9", 49152, "192.0.2.3", 443)
+        before = snapshot()
+        self.assertEqual(runner.win_stable_owners(before, snapshot()), {key:"claude"})
+        row["born"] += 1
+        self.assertEqual(runner.win_stable_owners(before, snapshot()), {})
+
+    def test_windows_etw_loss_closes_only_named_session(self):
+        with patch.object(runner, "win_query") as query, patch.object(runner, "win_loss_counts", return_value=(0,1,0)):
+            with self.assertRaisesRegex(RuntimeError, "丢包"):
+                with runner.win_capture(self.dir) as trace:
+                    session = trace["CARE_TRACE"]
+        commands = [c.args[0] for c in query.call_args_list]
+        self.assertIn("Stop-NetEventSession", commands[-2])
+        self.assertIn("Remove-NetEventSession", commands[-1])
+        self.assertTrue(all(c.kwargs["variables"]["CARE_TRACE"] == session for c in query.call_args_list))
+
+    def test_windows_verify_ten_seconds_and_restore_even_on_failures(self):
+        from types import SimpleNamespace
+        from unittest.mock import Mock, call
+        for case in ("pass", "idle", "capture-error", "restore-error"):
+            with self.subTest(case=case), contextlib.ExitStack() as stack:
+                def stub(obj, name, **kwargs):
+                    return stack.enter_context(patch.object(obj, name, **kwargs))
+                api = Mock(spec=runner.Controller)
+                api.claude_connections.return_value = []
+                if case == "restore-error":
+                    api.switch.side_effect = [None, RuntimeError("restore")]
+                obs = SimpleNamespace(count=1)
+                def inform(_):
+                    if case != "idle":
+                        obs.count += 1
+                stub(runner, "win_physical", return_value=[{"ifIndex":3}])
+                stub(runner, "win_tun_id", return_value="id")
+                stub(runner, "win_tcp_owners", return_value={})
+                stub(runner, "win_capture", return_value=contextlib.nullcontext({"CARE_ETL":str(self.etl)}))
+                stub(runner, "win_read_capture", return_value=2,
+                     side_effect=RuntimeError("leak") if case == "capture-error" else None)
+                stub(runner.socket, "create_connection", side_effect=OSError("fixture"))
+                stub(runner.time, "monotonic", return_value=10)
+                sleep = stub(runner.time, "sleep")
+                if case == "pass":
+                    self.assertTrue(runner.win_verify(api, obs, "ClaudeCare", "id", self.dir, inform).startswith("PASS"))
+                else:
+                    with self.assertRaises(RuntimeError):
+                        runner.win_verify(api, obs, "ClaudeCare", "id", self.dir, inform)
+                self.assertEqual(api.switch.call_args_list, [call(runner.cfg.TEST), call(runner.cfg.NORMAL)])
+                sleep.assert_called_once_with(10)
+
+    def test_windows_control_authentication_binds_command(self):
+        from unittest.mock import Mock
+        import hashlib
+        import hmac
+        secret, server_nonce, client_nonce = "00" * 32, "a" * 64, "b" * 64
+        signed = f"{server_nonce}:{client_nonce}:verify".encode()
+        proof = hmac.new(bytes.fromhex(secret), signed, hashlib.sha256).hexdigest()
+        for command in ("stop", "verify"):
+            peer = Mock()
+            stream = io.BytesIO(f"{command} {client_nonce} {proof}\n".encode())
+            with patch.object(runner.secrets, "token_hex", return_value=server_nonce):
+                if command == "stop":
+                    with self.assertRaises(RuntimeError):
+                        runner.win_handshake(peer, stream, secret)
+                else:
+                    self.assertEqual(runner.win_handshake(peer, stream, secret), command)
+                    reply = hmac.new(bytes.fromhex(secret), b"server:" + signed, hashlib.sha256).hexdigest()
+                    peer.sendall.assert_called_with((reply + "\n").encode())
+
+
+class ProfileDiscoveryTests(unittest.TestCase):
+    def test_manual_proxy_settings_exclude_disabled_scoped_and_pac(self):
+        sample = ("<dictionary> {\n  HTTPEnable : 1\n  HTTPProxy : 127.0.0.1\n  HTTPPort : 8080\n"
+                  "  HTTPSEnable : 0\n  HTTPSProxy : ignored.invalid\n  HTTPSPort : 8900\n"
+                  "  ProxyAutoConfigEnable : 1\n  __SCOPED__ : <dictionary> {\n"
+                  "    SOCKSEnable : 1\n    SOCKSProxy : ::1\n    SOCKSPort : 9999\n  }\n}")
+        with patch.object(runtime.subprocess, "check_output", return_value=sample):
+            self.assertEqual(list(runtime._system_proxies("Darwin")),
+                             [{"type":"http","server":"127.0.0.1","server_port":8080}])
+
+    def test_wininet_per_protocol_parsed_without_private_labels(self):
+        import types
+        mock = types.SimpleNamespace(HKEY_CURRENT_USER=0,
+                                     OpenKey=lambda *args: contextlib.nullcontext(None),
+                                     QueryValueEx=lambda _, k: ({"ProxyEnable":1, "ProxyServer":
+                                         "http=127.0.0.1:8080;https=127.0.0.1:8080;socks=[::1]:1080"}[k], 0))
+        with patch.dict(sys.modules, {"winreg": mock}):
+            self.assertEqual([v["type"] for v in runtime._system_proxies("Windows")], ["http","http","socks"])
+
+    def test_clash_loopback_only_and_dedup(self):
+        with tempfile.TemporaryDirectory() as tmp, patch.object(platform, "system", return_value="Linux"), \
+             patch.object(runtime, "_system_proxies", return_value=[]), patch.dict(os.environ, {"XDG_CONFIG_HOME":tmp}):
+            folder = Path(tmp)
+            with patch.object(Path, "home", return_value=folder):
+                path = folder / "clash/config.yaml"
+                path.parent.mkdir()
+                path.write_text("mixed-port: 12345\nsocks-port: 12345\n  port: 9999\nport: 0\n")
+                (folder / "openvpn").mkdir()
+                (folder / "openvpn/example.ovpn").touch()
+                cfg = folder / "sing-box/config.json"
+                cfg.parent.mkdir()
+                cfg.write_text(json.dumps({"outbounds":[{"type":"http","tag":"never-print",
+                    "password":"test-credential","server":"fixture.invalid","server_port":443}]}))
+                found, notes = runtime.discover_nodes()
+            self.assertEqual(len(found),2)
+            self.assertTrue(any("1 个 .ovpn" in note for note in notes))
+            self.assertTrue(all("never-print" not in label and "fixture.invalid" not in label for label,_ in found))
+            node = next(n for _,n in found if n["type"] == "socks")
+            self.assertEqual((node["server"],node["server_port"]),("127.0.0.1",12345))
+
+    def test_sfm_wal_registry_cached_and_local_icloud(self):
+        import sqlite3
+        with tempfile.TemporaryDirectory() as tmp:
+            home = Path(tmp)
+            group = home / "Library/Group Containers/group.io.nekohasekai.sfamt"
+            configs = group / "configs"
+            configs.mkdir(parents=True)
+            cloud = home / "Library/Mobile Documents/iCloud~io~nekohasekai~sfamt/Documents"
+            cloud.mkdir(parents=True)
+            for path in (configs / "registered.json", configs / "cached.json", cloud / "selected.json"):
+                path.write_text("{}")
+            with contextlib.closing(sqlite3.connect(group / "settings.db")) as db:
+                db.execute("pragma journal_mode=wal")
+                db.execute("create table profiles (id integer, type integer, path text, [order] integer)")
+                db.execute("create table preferences (name text, data blob)")
+                db.executemany("insert into profiles values(?,?,?,?)", [(1,2,"configs/registered.json",1),
+                                (2,1,"selected.json",2),(3,1,"../../../escape.json",3)])
+                db.execute("insert into preferences values('selected_profile_id',?)", (bytes([4]),))
+                db.commit()
+                signature = [(p.name,p.stat().st_mtime_ns) for p in sorted(group.glob("settings.db*"))]
+                paths = list(runtime._sfm_paths(home, []))
+                self.assertEqual(signature,[(p.name,p.stat().st_mtime_ns) for p in sorted(group.glob("settings.db*"))])
+            self.assertEqual([p.name for _,p in paths], ["selected.json","registered.json","cached.json"])
+            self.assertIn("已选",paths[0][0])
+            self.assertIn("缓存",paths[-1][0])
+
+    def test_node_limit_and_optional_unknowns(self):
+        with tempfile.TemporaryDirectory() as tmp, patch.object(platform,"system",return_value="Linux"), \
+             patch.dict(os.environ,{"XDG_CONFIG_HOME":tmp}), patch.object(runtime,"_system_proxies",return_value=[]):
+            folder = Path(tmp)
+            (folder / "sing-box").mkdir()
+            rows=[{"type":"http","server":"fixture.invalid","server_port":n} for n in range(1,50)]
+            (folder/"sing-box/config.json").write_text(json.dumps({"outbounds":rows}))
+            with patch.object(Path,"home",return_value=folder):
+                found, notes = runtime.discover_nodes()
+            self.assertEqual(len(found),32)
+
+
+class VPNBridgeTests(unittest.TestCase):
+    def setUp(self):
+        self.identity = runtime.VPNIdentity("utun12", 23, "10.0.1.2", 117)
+        self.status = ("utun12: flags=8051<UP,POINTOPOINT,RUNNING,MULTICAST> mtu 1420 index 23\n"
+                       "\tinet 10.0.1.2 --> 10.0.1.2 netmask 0xffffff00\n\tgeneration id: 117\n")
+
+    def test_two_routes_identity_and_generation(self):
+        with patch.object(runtime.platform, "system", return_value="Darwin"), \
+                patch.object(runtime.socket, "if_nametoindex", return_value=23), \
+                patch.object(runtime, "_vpn_query", side_effect=[" interface: utun12\n"] * 2 + [self.status]):
+            self.assertEqual(runtime.current_vpn(), self.identity)
+        # No route query after start, even though the new project TUN may now own the default.
+        with patch.object(runtime.platform, "system", return_value="Darwin"), \
+                patch.object(runtime.socket, "if_nametoindex", return_value=23), \
+                patch.object(runtime, "_vpn_query", return_value=self.status.replace("id: 117", "id: 118")) as query:
+            with self.assertRaises(RuntimeError):
+                runtime.require_vpn(self.identity)
+            query.assert_called_once_with("/sbin/ifconfig", "-v", "utun12")
+
+    def test_no_route_no_ambiguous_source_or_generation(self):
+        with patch.object(runtime.platform, "system", return_value="Darwin"), \
+                patch.object(runtime, "_vpn_query", side_effect=["interface: utun12\n", "interface: en0\n"]), \
+                patch.object(runtime, "_read_vpn") as read:
+            with self.assertRaises(RuntimeError):
+                runtime.current_vpn()
+            read.assert_not_called()
+        for status in [self.status.replace("id:", "?"), self.status + "  inet 10.0.1.3 mask\n",
+                       self.status.replace("RUNNING", "DOWN")]:
+            with self.subTest(status=status), patch.object(runtime.platform, "system", return_value="Darwin"), \
+                    patch.object(runtime, "_vpn_query", return_value=status):
+                with self.assertRaises(RuntimeError):
+                    runtime._read_vpn("utun12")
+
+    def test_socket_binding_and_readback(self):
+        with patch.object(runtime, "require_vpn") as check, patch.object(runtime.socket, "socket") as make:
+            sock = make.return_value
+            sock.getsockopt.return_value = self.identity.index
+            sock.getsockname.return_value = (self.identity.address, 30000)
+            self.assertIs(runtime.bound_vpn_socket(self.identity), sock)
+            check.assert_called_once_with(self.identity)
+            sock.setsockopt.assert_called_once_with(runtime.socket.IPPROTO_IP, 25, self.identity.index)
+            sock.bind.assert_called_once_with((self.identity.address, 0))
+            sock.getsockopt.return_value = 1
+            with self.assertRaises(RuntimeError):
+                runtime.bound_vpn_socket(self.identity)
+            sock.close.assert_called_once()
+        with patch.object(runtime, "require_vpn", side_effect=RuntimeError()), \
+                patch.object(runtime.socket, "socket") as make:
+            with self.assertRaises(RuntimeError):
+                runtime.bound_vpn_socket(self.identity)
+            make.assert_not_called()
+
+    def test_authority_and_doh_ownership(self):
+        for target in ("127.0.0.1:443", "[::1]:443", "0.0.0.0:80", "foo.local:80",
+                       "example.org:0", "example.org:65536", "127.1:443", "intranet:80",
+                       "ex\x00ample.org:443", "224.0.0.1:80"):
+            with self.subTest(target=target), self.assertRaises(ValueError):
+                runtime._authority(target)
+        self.assertEqual(runtime._authority("WWW.EXAMPLE.ORG.:443"), ("www.example.org", 443))
+        payload = {"Status":0, "Question":[{"type":1,"name":"www.example.org."}], "Answer":[
+            {"type":1,"name":"unrelated.org.","data":"8.8.4.4"},
+            {"type":5,"name":"www.example.org.","data":"edge.example.org."},
+            {"type":1,"name":"edge.example.org.","data":"1.0.0.1"}]}
+        self.assertEqual(runtime._doh_answer(payload,"www.example.org"), "1.0.0.1")
+        with self.assertRaises(ValueError):
+            runtime._doh_answer(payload,"different.example.org")
+        payload["Answer"][-1]["data"] = "192.168.1.1"
+        with self.assertRaises(ValueError):
+            runtime._doh_answer(payload,"www.example.org")
+
+    def test_loopback_authorization_and_latched_disconnect(self):
+        import base64
+        import socket
+        import threading
+        from unittest.mock import Mock
+
+        lost = threading.Event()
+        owner_notice = threading.Event()
+        def require(identity):
+            if lost.is_set():
+                raise RuntimeError("fixture: identity disappeared")
+
+        endpoint, observer = socket.socketpair()
+        self.addCleanup(endpoint.close)
+        self.addCleanup(observer.close)
+        observer.settimeout(5)
+        addresses = []
+        @contextlib.contextmanager
+        def outbound(server, address, port):
+            addresses.append((address, port))
+            with server.track(endpoint) as stream:
+                yield stream
+
+        def connect(node, credential, destination):
+            sock = socket.create_connection((node["server"],node["server_port"]),timeout=5)
+            self.addCleanup(sock.close)
+            sock.sendall((f"CONNECT {destination} HTTP/1.1\r\nProxy-Authorization: Basic {credential}"
+                          "\r\n\r\n").encode("ascii"))
+            return sock
+
+        with patch.object(runtime.platform, "system", return_value="Darwin"), \
+                patch.object(runtime.os, "geteuid", return_value=501, create=True), \
+                patch.object(runtime, "require_vpn", side_effect=require), \
+                patch.object(runtime._VPNServer, "outbound", new=outbound), \
+                patch.object(runtime, "_vpn_query", new=Mock(side_effect=AssertionError("live query"))):
+            with runtime.vpn_bridge(self.identity, lost=owner_notice) as node:
+                key = base64.b64encode(("vpn:" + node["password"]).encode("ascii")).decode("ascii")
+                wrong = connect(node, "invalid", "9.9.9.9:443")
+                self.assertIn(b"407", wrong.recv(4096))
+                denied = connect(node, key, "[::1]:443")
+                self.assertIn(b"502", denied.recv(4096))
+                self.assertEqual(addresses, [])
+                live = connect(node, key, "9.9.9.9:443")
+                self.assertIn(b"200 Connection Established", live.recv(4096))
+                live.sendall(b"payload")
+                self.assertEqual(observer.recv(100), b"payload")
+                self.assertFalse(owner_notice.is_set())
+                lost.set()
+                self.assertTrue(owner_notice.wait(5))
+                self.assertEqual(observer.recv(1), b"")
+                self.assertEqual(live.recv(1), b"")
+                # Even an identical identity reappearing cannot resurrect this bridge.
+                lost.clear()
+                try:
+                    late = connect(node, key, "9.9.9.9:443")
+                    self.assertEqual(late.recv(100), b"")
+                except ConnectionError:
+                    pass
+                self.assertEqual(addresses, [("9.9.9.9",443)])
+            with socket.socket() as check:
+                check.settimeout(0.5)
+                self.assertNotEqual(check.connect_ex((node["server"],node["server_port"])), 0)
+
+
+class BridgeDiagnosticsTests(unittest.TestCase):
+    def setUp(self):
+        self.trace = runtime.BridgeDiagnostics()
+        self.node = {"username": "vpn", "password": "local-test-secret"}
+        # Only unnamed local socket pairs. No system interface or DNS requests.
+        self.server = object.__new__(runtime._VPNServer)
+        self.server.password = self.node["password"]
+        self.server.diagnostics = self.trace
+        self.server.closed = runtime.threading.Event()
+        self.server.lock = runtime.threading.Lock()
+        self.server.streams = set()
+
+    def request(self, node, *, target=None, resolve=None, dial_error=None):
+        target = target or runtime.VPN_PROBE_HOST + ":443"
+        incoming, caller = runtime.socket.socketpair()
+        upstream, listener = runtime.socket.socketpair()
+        @contextlib.contextmanager
+        def dial(address, port, **kwargs):
+            if dial_error is not None:
+                raise dial_error
+            yield upstream
+        with incoming, caller, upstream, listener, \
+                patch.object(self.server, "resolve", side_effect=resolve or (lambda *a, **k: "fixture")), \
+                patch.object(self.server, "outbound", side_effect=dial):
+            caller.settimeout(2)
+            auth = runtime.base64.b64encode(("vpn:" + node["password"]).encode()).decode()
+            caller.sendall(f"CONNECT {target} HTTP/1.1\r\nProxy-Authorization: Basic {auth}\r\n\r\n".encode())
+            caller.shutdown(runtime.socket.SHUT_WR)
+            listener.shutdown(runtime.socket.SHUT_WR)
+            runtime._VPNConnect(incoming, None, self.server)
+            return caller.recv(512)
+
+    def test_one_use_per_role_same_bridge_rejects_wrong_target_and_foreign_credentials(self):
+        self.assertIn(b"200", self.request(self.node))
+        for role in runtime.BRIDGE_PROBE_ROLES:
+            self.assertEqual(self.trace.snapshot(role), [])
+            probe = runtime.vpn_probe_node(self.node, role)
+            self.assertEqual(set(probe), set(self.node))
+            other = runtime.vpn_probe_node({**self.node, "password": "other instance"}, role)
+            self.assertIn(b"407", self.request(other))
+            self.assertIn(b"407", self.request(probe, target="other.example:443"))
+            self.assertEqual(self.trace.snapshot(role), [])
+            self.assertIn(b"200", self.request(probe))
+            rows = self.trace.snapshot(role)
+            self.assertTrue(runtime.bridge_trace_passed(rows))
+            self.assertEqual([r["stage"] for r in rows], list(runtime.BRIDGE_STAGES))
+            self.assertIn(b"407", self.request(probe))
+            self.assertEqual(self.trace.snapshot(role), rows)
+
+    def test_phase_faults_are_separate_redacted_and_cannot_overwrite_first_failure(self):
+        secret = "sensitive-upstream-data"
+        cases = [
+            ("user_before", "bridge_doh", "tls_error", runtime.ssl.SSLCertVerificationError(secret)),
+            ("admin", "bridge_dial", "refused", ConnectionRefusedError(secret)),
+            ("user_after", "bridge_doh", "vpn_lost", RuntimeError(secret)),
+        ]
+        for role, stage, code, exc in cases:
+            with self.subTest(role=role):
+                def fail(*args, **kwargs):
+                    if role == "user_after":
+                        self.server.closed.set()
+                    raise exc
+                probe = runtime.vpn_probe_node(self.node, role)
+                self.request(probe, resolve=fail if stage == "bridge_doh" else None,
+                             dial_error=exc if stage == "bridge_dial" else None)
+                rows = self.trace.snapshot(role)
+                self.assertEqual((rows[-1]["stage"], rows[-1]["result"]), (stage, code))
+                self.assertTrue(runtime.valid_bridge_trace(rows))
+                self.assertFalse(runtime.bridge_trace_passed(rows))
+                for value in (secret, self.node["password"], probe["password"], runtime.VPN_PROBE_HOST):
+                    self.assertNotIn(value, json.dumps(rows))
+                self.server.closed.clear()
+                self.assertIn(b"407", self.request(probe))
+
+    def test_total_budget_interrupts_an_inflight_read_without_granting_a_new_stage_timeout(self):
+        pending = []
+        def slow_doh(host, *, attempt):
+            a, b = runtime.socket.socketpair()
+            with a, b, attempt.monitor(a):
+                pending.extend(self.trace.snapshot("admin"))
+                a.settimeout(2)  # The shared budget must interrupt sooner.
+                self.assertEqual(a.recv(1), b"")
+                raise OSError("private socket detail")
+        start = runtime.time.monotonic()
+        # The bridge reserves 2s for the client TLS and response.
+        node = runtime.vpn_probe_node(self.node, "admin", start + 2.2)
+        self.request(node, resolve=slow_doh)
+        self.assertLess(runtime.time.monotonic() - start, 1.5)
+        self.assertEqual(pending[-1]["result"], "pending")
+        self.assertTrue(runtime.valid_bridge_trace(pending))
+        self.assertEqual(self.trace.snapshot("admin")[-1]["result"], "timeout")
+
+    def test_expired_and_malformed_traces_fail_closed(self):
+        node = runtime.vpn_probe_node(self.node, "admin", runtime.time.monotonic() - 1)
+        self.request(node, resolve=lambda *a, **k: self.fail("expired probe resolved an address"))
+        rows = self.trace.snapshot("admin")
+        self.assertEqual((rows[-1]["stage"], rows[-1]["result"]), ("bridge_doh", "timeout"))
+        for invalid in (list(reversed(rows)), rows * 2, [{**rows[0], "detail": "sensitive"}],
+                        [{**rows[0], "elapsed_ms": True}], [{**rows[0], "result": "unexpected"}]):
+            self.assertFalse(runtime.valid_bridge_trace(invalid))
+
+
+class DashboardLauncherTests(unittest.TestCase):
+    def test_default_views_only_open_the_dashboard(self):
+        for view in runtime.DASHBOARD_VIEWS:
+            with self.subTest(view=view), patch.object(runtime.subprocess, "Popen") as proc:
+                self.assertEqual(runtime._ui_main(["--dashboard-launch", view]), 0)
+                args, opts = proc.call_args
+                self.assertEqual(args[0][-2:], ["--dashboard-host", view])
+                self.assertIs(opts["stdin"], runtime.subprocess.DEVNULL)
+                self.assertTrue(opts["close_fds"])
+        with patch.object(runtime.subprocess, "Popen") as proc, self.assertRaises(ValueError):
+            runtime._ui_main(["--dashboard-launch", "start"])
+        proc.assert_not_called()
+
+    def test_child_failure_opens_a_gui_diagnostic(self):
+        with patch.object(runtime.subprocess, "run") as call, patch.object(runtime, "_gui_error") as dialog:
+            call.return_value.returncode = 1
+            self.assertEqual(runtime._ui_main(["--dashboard-host", "overview"]), 1)
+            self.assertEqual(call.call_args.args[0][-3:], ["dashboard", "--view", "overview"])
+            dialog.assert_called_once()
+
+    @unittest.skipUnless(sys.platform == "darwin", "需要 Darwin 本地对端身份接口")
+    def test_admin_channel_authenticates_peers_before_receiving_any_fd(self):
+        left, right = runtime.socket.socketpair()
+        with left, right:
+            self.assertEqual(runtime._peer_uid(left), os.geteuid())
+            with self.assertRaises(RuntimeError):
+                runtime._receive_admin_pipes(right, os.geteuid() + 1)
+
+    @unittest.skipUnless(sys.platform == "darwin", "模拟 macOS 图形授权")
+    def test_cancel_before_handoff_never_runs_worker(self):
+        from unittest.mock import Mock
+        uid = Path("/dev/console").stat().st_uid or 501
+        proc = Mock()
+        proc.poll.return_value = 1
+        with patch.object(runtime.os, "geteuid", return_value=uid), \
+                patch.object(runtime.subprocess, "Popen", return_value=proc) as popen:
+            if Path("/dev/console").stat().st_uid == 0:
+                self.skipTest("当前没有拥有桌面的用户")
+            with self.assertRaisesRegex(RuntimeError, "授权已取消或未完成"):
+                with runtime.native_admin_worker("start", vpn_session=True):
+                    self.fail("取消后进入了 worker")
+            cmd = popen.call_args.args[0]
+            self.assertEqual(cmd[-2:], ["start", "--vpn-session"])
+            self.assertFalse(Path(cmd[-3]).parent.exists())
+            proc.terminate.assert_not_called()
+
+    @unittest.skipUnless(hasattr(runtime.socket, "recv_fds"), "需要本地 SCM_RIGHTS")
+    def test_anonymous_pipes_transfer_separate_live_input_and_output(self):
+        left, right = runtime.socket.socketpair()
+        with left, right, contextlib.ExitStack() as stack:
+            r1, w1 = os.pipe()
+            r2, w2 = os.pipe()
+            for fd in (r1, w1, r2, w2):
+                stack.callback(os.close, fd)
+            runtime.socket.send_fds(left, [b"1"], [r1, w2])
+            with patch.object(runtime, "_peer_uid", return_value=502):
+                source, sink = runtime._receive_admin_pipes(right, 502)
+            stack.callback(os.close, source)
+            stack.callback(os.close, sink)
+            os.write(w1, b"session")
+            self.assertEqual(os.read(source, 20), b"session")
+            os.write(sink, b"status")
+            self.assertEqual(os.read(r2, 20), b"status")
+            runtime.socket.send_fds(left, [b"1"], [w1, r2])
+            with patch.object(runtime, "_peer_uid", return_value=502), self.assertRaises(RuntimeError):
+                runtime._receive_admin_pipes(right, 502)
+
+    @unittest.skipUnless(sys.platform == "darwin", "需要 Darwin 本地授权通道")
+    def test_worker_relays_payload_and_status_without_putting_payload_in_argv(self):
+        uid = os.geteuid()
+        if uid <= 0 or Path("/dev/console").stat().st_uid != uid:
+            self.skipTest("需要普通桌面用户环境")
+        # Only the OS authorization prompt is replaced. A separate unprivileged
+        # fixture receives the real descriptors and keeps both streams live.
+        spawn = runtime.subprocess.Popen
+        commands = []
+        mock_child = """import os,socket,sys
+with socket.socket(socket.AF_UNIX,socket.SOCK_STREAM) as link:
+    link.connect(sys.argv[1])
+    data,fds,flags,_=socket.recv_fds(link,1,2)
+with os.fdopen(fds[0],'r') as incoming, os.fdopen(fds[1],'w') as outgoing:
+    if incoming.readline() == 'private-payload\\n':
+        print('READY',file=outgoing,flush=True)
+    assert incoming.readline() == ''
+"""
+
+        def fixture(args, **options):
+            commands.append(args)
+            return spawn([sys.executable, "-I", "-B", "-c", mock_child, args[-3]], **options)
+        with patch.object(runtime.subprocess, "Popen", side_effect=fixture), \
+                patch.object(runtime, "_peer_uid", return_value=0), runtime.native_admin_worker("start", vpn_session=True) as child:
+            self.assertEqual(child.poll(), None)
+            child.stdin.write("private-payload\n")
+            child.stdin.flush()
+            self.assertEqual(child.stdout.readline(), "READY\n")
+            self.assertFalse(Path(commands[0][-3]).exists())
+            self.assertNotIn("private-payload", " ".join(commands[0]))
+            child.stdin.close()
+            self.assertEqual(child.wait(timeout=3), 0)
+
+    @unittest.skipUnless(hasattr(runtime.socket, "recv_fds"), "需要本地 SCM_RIGHTS")
+    def test_session_control_requires_connected_anonymous_stream_and_both_pipes(self):
+        socket = runtime.socket
+        with contextlib.ExitStack() as stack:
+            sender, receiver = [stack.enter_context(s) for s in socket.socketpair()]
+            own, worker = [stack.enter_context(s) for s in socket.socketpair()]
+            r1, w1 = os.pipe()
+            r2, w2 = os.pipe()
+            for fd in (r1, w1, r2, w2):
+                stack.callback(os.close, fd)
+            stack.enter_context(patch.object(runtime, "_peer_uid", return_value=501))
+            for wrong in ([r1, w2], [r1, w2, r2]):
+                socket.send_fds(sender, [b"1"], wrong)
+                with self.assertRaises((ValueError, RuntimeError, OSError)):
+                    runtime._receive_admin_pipes(receiver, 501, session_control=True)
+            socket.send_fds(sender, [b"1"], [r1, w2, worker.fileno()])
+            source, sink, command_fd = runtime._receive_admin_pipes(receiver, 501, session_control=True)
+            stack.callback(os.close, source)
+            stack.callback(os.close, sink)
+            control = stack.enter_context(socket.socket(fileno=command_fd))
+            control.settimeout(1)
+            own.sendall(b"fixture session")
+            self.assertEqual(control.recv(32), b"fixture session")
+
+    @unittest.skipUnless(sys.platform == "darwin", "需要 macOS 本地对端身份接口")
+    def test_admin_exec_handoff_preserves_the_session_control_socket(self):
+        from concurrent.futures import ThreadPoolExecutor
+        import subprocess
+        uid = os.geteuid()
+        if uid <= 0 or Path("/dev/console").stat().st_uid != uid:
+            self.skipTest("需要当前普通桌面用户")
+        socket = runtime.socket
+        with contextlib.ExitStack() as stack:
+            folder = stack.enter_context(tempfile.TemporaryDirectory(dir="/private/tmp"))
+            address = str(Path(folder) / "ui")
+            listener = stack.enter_context(socket.socket(socket.AF_UNIX, socket.SOCK_STREAM))
+            listener.bind(address)
+            listener.listen(1)
+            listener.settimeout(3)
+            page, worker = [stack.enter_context(s) for s in socket.socketpair()]
+            page.settimeout(3)
+            source, writer = os.pipe()
+            reader, sink = os.pipe()
+            for fd in (source, writer, reader, sink):
+                stack.callback(os.close, fd)
+
+            def send_descriptors():
+                peer, _ = listener.accept()
+                with peer:
+                    return socket.send_fds(peer, [b"1"], [source, sink, worker.fileno()])
+
+            def fixture_at_exec(executable, argv):
+                self.assertEqual(argv[-4:-1], ["start", "--vpn-session", "--session-control-fd"])
+                fd = int(argv[-1])
+                try:
+                    self.assertTrue(os.get_inheritable(fd))
+                    # Only a fixture receives this descriptor after exec. No desktop worker runs.
+                    code = ("import socket, sys\nwith socket.socket(fileno=int(sys.argv[1])) as sock:\n"
+                            "    sock.sendall(b'inherited')")
+                    subprocess.run([executable, "-I", "-B", "-c", code, str(fd)], close_fds=False,
+                                   timeout=3, check=True)
+                finally:
+                    os.close(fd)
+
+            pool = stack.enter_context(ThreadPoolExecutor(max_workers=1))
+            transferred = pool.submit(send_descriptors)
+            with patch.object(os, "geteuid", return_value=0), patch.dict(os.environ), \
+                    patch.object(os, "dup2") as redirect, patch.object(os, "execv", side_effect=fixture_at_exec):
+                runtime._admin_channel(address, "start", True, session_control=True)
+                self.assertEqual([args.args[1] for args in redirect.call_args_list], [0, 1, 2])
+            self.assertEqual(transferred.result(timeout=3), 1)
+            self.assertEqual(page.recv(32), b"inherited")
+
+
+class AutomaticAcceptanceTests(unittest.TestCase):
+    def test_test_desktop_refuses_prior_session_and_stale_or_replayed_open(self):
+        import time
+        from unittest.mock import Mock
+        for age, existing, expected in ((0,True,0),(3_000_000_000,False,0),(0,False,1)):
+            app=runner.TestDesktop()
+            with patch.object(runner,"mac_claude_running",return_value=existing), \
+                    patch.object(runner.subprocess,"Popen",return_value=Mock()) as launch, patch("builtins.print"):
+                timestamp=time.time_ns()-age
+                app.launch(timestamp)
+                app.launch(timestamp)
+                self.assertEqual(launch.call_count,expected)
+                if expected:
+                    self.assertEqual(launch.call_args.args[0],[str(app.executable)])
+
+    def test_only_request_normal_quit_of_live_direct_child_and_never_force(self):
+        from unittest.mock import Mock
+        app=runner.TestDesktop()
+        child=app.child=Mock(pid=8765)
+        child.poll.return_value=None
+        with patch.object(runner.env,"pid_path",return_value="/different/fixture"), \
+                patch.object(runner.subprocess,"run") as request:
+            self.assertEqual(app.finish(),"unconfirmed")
+            request.assert_not_called()
+        with patch.object(runner.env,"pid_path",return_value=str(app.executable)), \
+                patch.object(runner.subprocess,"run",return_value=Mock(returncode=0,stdout="requested")) as request, \
+                patch("builtins.print"):
+            self.assertEqual(app.finish(),"closed_owned")
+            self.assertEqual(request.call_args.args[0][-2:],[str(child.pid),str(app.executable)])
+            child.wait.side_effect=runner.subprocess.TimeoutExpired("wait",6)
+            self.assertEqual(app.finish(),"owned_wait")
+        child.terminate.assert_not_called()
+        child.kill.assert_not_called()
+        child.poll.return_value=0
+        self.assertEqual(app.finish(),"unconfirmed")
+
+    def test_automatic_verify_joins_app_ownership_with_network_and_preserves_failure(self):
+        for network, app, success, cause in [(None,"closed_owned",True,None),
+                        (None,"unconfirmed",False,"app_launch_unconfirmed"),
+                        (RuntimeError("sample"),"closed_owned",False,"verify_unconfirmed")]:
+            with self.subTest(success=success,cause=cause), \
+                    patch.object(runner,"private_pipe_reply",return_value={"app":app}), \
+                    patch.object(runner,"verify",side_effect=network) as verify, \
+                    patch.object(runner,"step_event") as event, patch("builtins.print") as output:
+                self.assertEqual(runner.automatic_verify(None,None,"utun7",2,None),success)
+                verify.call_args.kwargs["on_window"]()
+                self.assertTrue(any(c.args[0].startswith("CC-APP launch ") for c in output.call_args_list))
+                if cause:
+                    event.assert_called_with("verify","fail",cause=cause)
+                else:
+                    event.assert_called_with("verify","pass")
+
+    def test_automatic_gui_authorizes_once_and_returns_own_worker_receipt(self):
+        from unittest.mock import Mock
+        import time
+        class Worker:
+            def __init__(self):
+                self.stdin=io.StringIO()
+                self.stdout=io.StringIO("READY — fixture\nCC-APP launch " + str(time.time_ns()) +
+                                        "\nCC-APP finish\n")
+                self.returncode=0
+                self.wait=lambda:0
+        with tempfile.TemporaryDirectory() as folder:
+            output=io.StringIO()
+            worker=Worker(); test_app=Mock()
+            test_app.finish.return_value="closed_owned"
+            channel=Mock()
+            with patch.object(runner,"ROOT",Path(folder)), patch.object(runner.platform,"system",return_value="Darwin"), \
+                    patch.object(runner.os,"geteuid",return_value=501,create=True), \
+                    patch.object(runner,"TestDesktop",return_value=test_app), patch.object(runner,"setup_nodes",return_value=0), \
+                    patch.object(runner,"wait_for_claude_exit"), patch.object(runner,"page_start_check"), \
+                    patch.object(runtime,"native_admin_worker",return_value=contextlib.nullcontext(worker)) as auth, \
+                    patch("builtins.input",side_effect=AssertionError("unexpected extra confirmation")), \
+                    contextlib.redirect_stdout(output):
+                self.assertEqual(runner.page_task("acceptance",session_control=channel),0)
+            test_app.preflight.assert_called_once()
+            test_app.launch.assert_called_once()
+            test_app.finish.assert_called_once()
+            auth.assert_called_once_with("acceptance",vpn_session=False,session_control=channel)
+            receipt=json.loads(next((Path(folder)/"logs").glob("health-*.json")).read_bytes())
+            self.assertEqual(receipt["workflow"],"one_click")
+            self.assertEqual(receipt["checks"]["verify"]["status"],"unobserved")
+            self.assertNotIn("CC-APP",output.getvalue())
+
+    def test_acceptance_requires_fresh_plan_and_macos_worker_handle(self):
+        model=runner.DashboardState()
+        model.plan={"id":"fixture"}
+        model.edits=[]
+        with patch.object(runner.platform,"system",return_value="Darwin"), patch.object(runner.threading,"Thread") as th:
+            for payload in ({},{"confirmed":True},{"confirmed":True,"plan_id":"stale"}):
+                with self.assertRaises(ValueError):
+                    model.action({"action":"acceptance",**payload})
+            th.assert_not_called()
+            model.action({"action":"acceptance","confirmed":True,"plan_id":"fixture"})
+            th.assert_called_once()
+            with self.assertRaises(ValueError):
+                runner.page_task("acceptance")
+        other=runner.DashboardState()
+        with patch.object(runner.platform,"system",return_value="Windows"), self.assertRaises(ValueError):
+            other.action({"action":"acceptance","confirmed":True,"plan_id":"fixture"})
+
+
+class AutomaticWorkerLifecycleTests(unittest.TestCase):
+    @unittest.skipIf(os.name == "nt", "macOS supervisor uses POSIX user identities")
+    def test_worker_always_restores_after_success_or_rejected_evidence(self):
+        from types import SimpleNamespace
+        from unittest.mock import MagicMock, Mock
+        for verdict, with_vpn in ((True, False), (True, True), (False, True)):
+            with self.subTest(verdict=verdict), tempfile.TemporaryDirectory() as folder, contextlib.ExitStack() as st:
+                def replace(owner,name,**opts):
+                    return st.enter_context(patch.object(owner,name,**opts))
+                net=Mock()
+                net.poll.side_effect=lambda: 0 if net.terminate.called else None
+                net.stdout=io.StringIO("")
+                child=MagicMock()
+                child.__enter__.return_value=net
+                replace(runner.subprocess,"Popen",return_value=child)
+                replace(runner,"STATE",new=Path(folder))
+                replace(runner.cfg,"select_node",return_value={"server":"fixture.example"})
+                replace(runner.cfg,"build",return_value={})
+                replace(runner.cfg,"build_vpn",return_value={})
+                vpn = Mock() if with_vpn else None
+                dns_monitor = replace(runner.env, "NativeDNSLog")
+                live = dns_monitor.return_value.__enter__.return_value
+                replace(Path,"is_file",return_value=True)
+                original_stat=Path.stat
+                st.enter_context(patch.dict(os.environ,{"SUDO_UID":"501"}))
+                def stat_path(path,*args,**kwargs):
+                    return SimpleNamespace(st_uid=501) if str(path)=="/dev/console" else original_stat(path,*args,**kwargs)
+                replace(Path,"stat",new=stat_path)
+                import pwd
+                replace(pwd,"getpwuid",return_value=SimpleNamespace(pw_name="fixture"))
+                replace(runtime,"find_sing_box",return_value="fixture")
+                replace(runner,"server_socket",return_value=contextlib.nullcontext(Mock()))
+                baseline=replace(runner,"network_baseline",return_value=["fixture"])
+                def interfaces():
+                    if child.__enter__.called and not net.terminate.called:
+                        return [(1, "fixture"), (9, "utun0")]
+                    return [(1, "fixture")]
+                replace(runner.socket,"if_nameindex",side_effect=interfaces)
+                replace(runner.socket,"if_nametoindex",return_value=9)
+                sock=MagicMock()
+                sock.__enter__.return_value.getsockname.return_value=("127.0.0.1",12345)
+                replace(runner.socket,"socket",return_value=sock)
+                replace(runner,"Controller")
+                replace(runner.env,"resolver_view",return_value="")
+                replace(runner.env,"default_resolvers",return_value=[])
+                replace(runner.env,"confirm_routes")
+                replace(runner,"syntax_check")
+                replace(runner,"Observations")
+                replace(runner,"mac_claude_running",return_value=False)
+                no_manual_launch=replace(runner,"launch_mac_claude",side_effect=AssertionError("unexpected manual launch"))
+                run=replace(runner,"automatic_verify",return_value=verdict)
+                events=replace(runner,"step_event")
+                st.enter_context(contextlib.redirect_stdout(io.StringIO()))
+                if verdict:
+                    runner.start({},vpn=vpn,session_control=Mock(),auto_acceptance=True)
+                else:
+                    with self.assertRaisesRegex(RuntimeError,"已停止并核对恢复"):
+                        runner.start({},vpn=vpn,session_control=Mock(),auto_acceptance=True)
+                run.assert_called_once()
+                self.assertIs(run.call_args.kwargs["dns_log"], live if with_vpn else None)
+                if with_vpn:
+                    live.mark_active.assert_called_once_with()
+                    dns_monitor.return_value.__exit__.assert_called_once()
+                else:
+                    dns_monitor.assert_not_called()
+                no_manual_launch.assert_not_called()
+                self.assertEqual(baseline.call_count,2)
+                net.terminate.assert_called_once()
+                self.assertEqual(events.call_args_list[-1].args,("stop","pass"))
