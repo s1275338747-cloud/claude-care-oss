@@ -2,6 +2,15 @@
 
 Claude Care OSS 是 Claude Desktop 的本地网络诊断与隔离工具。图形工作台可以检查出口与 DNS、预览和回滚配置优化，并通过真实 Claude 请求验证断线保护。Python 3.9+ 标准库负责诊断和进程管理，独立安装的 sing-box 负责 TUN 和网络分流。
 
+## 下载 V1.0 源码
+
+| 选择系统 | 解压后双击 |
+| --- | --- |
+| **[下载 macOS 源码 ZIP](https://github.com/s1275338747-cloud/claude-care-oss/releases/download/v1.0/claude-care-oss-v1.0.zip)** | `macos/0-体检与一键优化.command` |
+| **[下载 Windows 源码 ZIP](https://github.com/s1275338747-cloud/claude-care-oss/archive/refs/tags/v1.0.zip)** | `windows/0-check-and-optimize.bat` |
+
+两个 ZIP 都包含同一版本的完整源码和两个平台的启动脚本。macOS 链接提供保留脚本执行权限的发布包，Windows 链接直接下载 GitHub 的 `v1.0` 标签源码。首次运行请先按[准备](#准备)安装 Python 和 sing-box。Windows 桌面隔离目前为实验性支持。
+
 ## V1.0 实机验收
 
 2026 年 12 月 5 日，一台 Mac 在**复用已连接 IPv4 全隧道 VPN** 的模式下，使用发布候选版 RC5.6 的「一键验收并恢复」完成整轮实测。**防泄漏 PASS，停止恢复 PASS。** V1.0（`1.0.0`）沿用此次实测的分流配置和验收逻辑。
