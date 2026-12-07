@@ -64,19 +64,22 @@ def unique_keys(pairs):
     return result
 
 
-def conflict(scope, key, value, desktop):
+def field_action(scope, key, value, desktop):
     env_scope = scope == ("env",) or (
         desktop and len(scope) == 3 and scope[0] == "mcpServers" and scope[2] == "env")
     desktop_root = desktop and not scope
     if env_scope or desktop_root:
         if key.upper() == "NODE_TLS_REJECT_UNAUTHORIZED":
-            return str(value).strip() == "0"
-        if key.upper() in PROXY_ENV:
-            return isinstance(value, str) and bool(value.strip())
-    return desktop_root and key in PROXY_FIELDS and bool(value)
+            if str(value) == "0":
+                return "repair_tls"
+        if key.upper() in PROXY_ENV and isinstance(value, str) and value.strip():
+            return "keep_proxy"
+    if desktop_root and key in PROXY_FIELDS and value:
+        return "keep_proxy"
+    return None
 
 
-def repair(raw, desktop):
+def repair(raw, desktop, *, retained_proxy_fields=None):
     """Remove selected members without serializing unrelated JSON or displaying secrets."""
     text = raw.decode("utf-8-sig")
     if not isinstance(json.loads(text, object_pairs_hook=unique_keys), dict):
@@ -100,9 +103,14 @@ def repair(raw, desktop):
             value, end = DECODER.raw_decode(text, value_start)
             tail = skip(end)
             child = scope + (key,)
-            if conflict(scope, key, value, desktop):
+            action = field_action(scope, key, value, desktop)
+            if action == "repair_tls":
                 changes.append(child)
             else:
+                if action == "keep_proxy" and retained_proxy_fields is not None:
+                    # An option's presence establishes neither ownership nor
+                    # obsolescence. Report the known field name only.
+                    retained_proxy_fields.add(key)
                 rendered = text[value_start:end]
                 if isinstance(value, dict) and (child == ("env",) or
                         (desktop and child[0] == "mcpServers" and len(child) <= 3)):
@@ -132,7 +140,7 @@ class Edit:
     changes: tuple
 
 
-def scan(*, report_files=False):
+def scan(*, report_files=False, retained_proxies=None):
     plan = []
     for key, path in sorted(targets().items()):
         try:
@@ -142,11 +150,17 @@ def scan(*, report_files=False):
         if report_files:
             print("检查本地配置", path)
         try:
-            after, changes = repair(raw, key.startswith("desktop"))
+            fields = set()
+            after, changes = repair(raw, key.startswith("desktop"), retained_proxy_fields=fields)
         except (ValueError, RecursionError) as exc:
             raise ValueError(f"{path} 无法安全解析：{exc}") from exc
         if changes:
             plan.append(Edit(key, path, raw, after, tuple(changes)))
+        if fields:
+            if retained_proxies is not None:
+                retained_proxies.append({"name": path.name, "fields": sorted(fields)})
+            if report_files:
+                print("已保留代理与绕过设置", json.dumps(sorted(fields), ensure_ascii=False))
     return plan
 
 

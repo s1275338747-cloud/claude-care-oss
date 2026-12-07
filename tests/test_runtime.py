@@ -223,6 +223,97 @@ class WindowsBackendTests(unittest.TestCase):
                     reply = hmac.new(bytes.fromhex(secret), b"server:" + signed, hashlib.sha256).hexdigest()
                     peer.sendall.assert_called_with((reply + "\n").encode())
 
+    def test_vpn_gateway_control_requires_exact_tuple_and_syn_and_checks_udp443(self):
+        import base64
+        import ipaddress
+        frame = bytearray(self.frame(853))
+        frame[26:34] = ipaddress.IPv4Address("192.168.77.10").packed + ipaddress.IPv4Address("192.168.77.1").packed
+        key = ("192.168.77.10", 49152, "192.168.77.1", 853)
+        for flags, valid in ((2, True), (18, False), (16, False)):
+            frame[47] = flags
+            self.assertEqual(runner.win_wire_packet(bytes(frame), control_tuple=key) == "control", valid)
+        frame[47] = 2
+        self.assertEqual(runner.win_wire_packet(bytes(frame), control_tuple=(key[0], 50000, *key[2:])), "other")
+        self.assertEqual(runner.win_wire_packet(self.frame(443, proto=17), control_tuple=key), "https")
+        row = "3 3 7516192769 " + base64.b64encode(frame).decode()
+        with patch.object(runner, "win_query", return_value=row) as query:
+            self.assertEqual(runner.win_read_capture({"CARE_ETL": str(self.etl)}, {3}, {}, control_tuple=key,
+                                                    window=(5, 100_000_005)), 1)
+            self.assertIn("TimeCreated", query.call_args.args[0])
+            self.assertEqual(query.call_args.kwargs["variables"]["CARE_FROM"], "5")
+
+    def test_vpn_control_paths_require_real_local_gateway_and_selected_tun_resolver(self):
+        import uuid
+        from types import SimpleNamespace
+        guid = str(uuid.uuid4())
+        ident = uuid.uuid4()
+        capture = [{"ifIndex": 3, "InterfaceGuid": guid}]
+        vpn = SimpleNamespace(physical_indices=(3,), index=7, tun_addresses=("172.19.0.1/30",), resolvers=())
+        data = {"phys": {"src": "192.168.44.18", "prefix": 24, "dest": "192.168.44.1", "hop": "0.0.0.0"},
+                "dns": {"src": "172.19.0.1", "dest": "172.19.0.2"}, "index": 8, "tunGuid": str(ident),
+                "physGuid": guid}
+        def paths():
+            with patch.object(runner, "win_query", return_value=json.dumps(data)):
+                return runner.win_vpn_probe_paths("ClaudeCare", ident, vpn, capture)
+        phys, dns = paths()
+        self.assertEqual((phys.index, dns.index, dns.target), (3, 8, "172.19.0.2"))
+        for obj, prop, bad in ((data["phys"], "dest", "203.0.113.1"), (data["phys"], "hop", "192.168.44.2"),
+                               (data["dns"], "dest", "203.0.113.7"), (data["dns"], "src", "192.168.44.18"),
+                               (data, "index", 7), (data, "physGuid", str(uuid.uuid4()))):
+            with self.subTest(prop=prop, bad=bad), patch.dict(obj, {prop: bad}), self.assertRaises(RuntimeError):
+                paths()
+
+    def test_vpn_windows_evidence_and_guarded_restoration(self):
+        from types import SimpleNamespace
+        from unittest.mock import Mock
+        for case in ("success", "idle", "missing-native", "missing-wire", "no-control", "vpn-lost", "vpn-lost-after"):
+            with self.subTest(case=case), contextlib.ExitStack() as stack:
+                def stub(obj, name, **kw):
+                    return stack.enter_context(patch.object(obj, name, **kw))
+                api = Mock(spec=runner.Controller)
+                api.claude_connections.return_value = []
+                obs = Mock(count=3)
+                obs.dns_seen.is_set.return_value = case != "missing-native"
+                obs.wire_dns_seen.is_set.return_value = case != "missing-wire"
+                def reload(_):
+                    if case != "idle":
+                        obs.count += 1
+                vpn = SimpleNamespace(index=7)
+                phys = runner.WinProbePath(3, "192.168.44.8", "192.168.44.1")
+                dns = runner.WinProbePath(8, "172.19.0.1", "172.19.0.2")
+                stub(runner, "win_physical", return_value=[{"ifIndex": 3}])
+                stub(runner, "win_vpn_probe_paths", return_value=(phys, dns))
+                stub(runner, "win_tun_id", return_value="identity")
+                lost = RuntimeError("identity lost")
+                revalidate = stub(runtime, "win_vpn_revalidate",
+                                  side_effect=[None, lost] if case == "vpn-lost" else
+                                  [None, None, lost] if case == "vpn-lost-after" else None)
+                stub(runner, "win_tcp_owners", return_value={})
+                stub(runner, "win_capture", return_value=contextlib.nullcontext({"CARE_ETL": str(self.etl)}))
+                key = (phys.source, 49152, phys.target, 853)
+                stub(runner, "win_gateway_control", return_value=key)
+                native = stub(runner, "win_native_dns", return_value="no_record")
+                wire = stub(runner.env, "_port53_exchange", return_value="reply")
+                read = stub(runner, "win_read_capture", return_value=4,
+                            side_effect=RuntimeError("物理对照") if case == "no-control" else None)
+                stub(runner.time, "monotonic", return_value=0)
+                stub(runner.time, "time_ns", side_effect=[0, 10_000_000_000])
+                stub(runner.time, "sleep")
+                def verify():
+                    return runner.win_verify(api, obs, "ClaudeCare", "identity", self.dir, reload, vpn)
+                if case == "success":
+                    self.assertTrue(verify().startswith("PASS"))
+                    self.assertEqual(read.call_args.kwargs["control_tuple"], key)
+                    self.assertNotEqual(native.call_args.args[0], wire.call_args.args[0])
+                    self.assertEqual(wire.call_args.kwargs["bind_socket"], dns.bind)
+                else:
+                    with self.assertRaises(RuntimeError):
+                        verify()
+                self.assertTrue(all(c.kwargs["overlay_index"] == 8 for c in revalidate.call_args_list))
+                self.assertEqual(api.switch.call_args.args[0], runner.cfg.TEST if case.startswith("vpn-lost") else runner.cfg.NORMAL)
+                if case == "vpn-lost":
+                    self.assertNotIn(runner.cfg.NORMAL, [c.args[0] for c in api.switch.call_args_list])
+
 
 class ProfileDiscoveryTests(unittest.TestCase):
     def test_manual_proxy_settings_exclude_disabled_scoped_and_pac(self):
@@ -320,6 +411,43 @@ class VPNBridgeTests(unittest.TestCase):
             with self.assertRaises(RuntimeError):
                 runtime.require_vpn(self.identity)
             query.assert_called_once_with("/sbin/ifconfig", "-v", "utun12")
+
+    def test_mac_overview_requires_two_distinct_targets_and_live_identity(self):
+        with patch.object(runtime.platform, "system", return_value="Darwin"), \
+                patch.object(runtime.socket, "if_nametoindex", return_value=self.identity.index), \
+                patch.object(runtime.socket, "create_connection", side_effect=AssertionError("network probe")), \
+                patch.object(runtime, "_vpn_query", side_effect=[" interface: utun12\n"] * 2 + [self.status]) as query:
+            summary = runtime.mac_connection_overview()
+        self.assertEqual(summary["state"], "tunnel_sampled")
+        self.assertEqual(set(summary), {"state", "message"})
+        self.assertNotIn(self.identity.name, str(summary))
+        self.assertNotIn(self.identity.address, str(summary))
+        self.assertNotIn("全隧道", summary["message"])
+        route1, route2, interface = [c.args for c in query.call_args_list]
+        self.assertEqual(route1, ("/sbin/route", "-n", "get", "-inet", "1.1.1.1"))
+        self.assertEqual(route2, ("/sbin/route", "-n", "get", "-inet", "208.67.222.222"))
+        self.assertEqual(interface, ("/sbin/ifconfig", "-v", self.identity.name))
+
+    def test_mac_overview_preserves_split_physical_and_unknown_observations(self):
+        iface = "interface: "
+        rejected = iface + "utun12\nflags: <UP,BLACKHOLE>"
+        failed = RuntimeError("private failure detail")
+        for lookups, hardware, expected in (
+                ([iface + "utun12", iface + "en0"], [], "mixed_routes"),
+                ([iface + "utun7", iface + "utun8"], [], "mixed_routes"),
+                ([iface + "utun12"] * 2 + [self.status.replace("RUNNING", "DOWN")], [], "virtual_sampled"),
+                ([iface + "ppp1"] * 2, [], "virtual_sampled"),
+                ([iface + "en0"] * 2, ["en0"], "hardware_sampled"),
+                ([iface + "en0"] * 2, [], "unconfirmed"),
+                ([iface + "bridge0"] * 2, [], "unconfirmed"),
+                ([iface + "en0", failed], [], "partial"),
+                ([rejected, failed], [], "query_error")):
+            with self.subTest(state=expected), patch.object(runtime.platform, "system", return_value="Darwin"), \
+                    patch("env_check.physical_interfaces", return_value=hardware), \
+                    patch.object(runtime, "_vpn_query", side_effect=lookups):
+                summary = runtime.mac_connection_overview()
+                self.assertEqual(summary["state"], expected)
+                self.assertNotIn("private failure detail", str(summary))
 
     def test_no_route_no_ambiguous_source_or_generation(self):
         with patch.object(runtime.platform, "system", return_value="Darwin"), \
@@ -720,18 +848,30 @@ with os.fdopen(fds[0],'r') as incoming, os.fdopen(fds[1],'w') as outgoing:
 
 class AutomaticAcceptanceTests(unittest.TestCase):
     def test_test_desktop_refuses_prior_session_and_stale_or_replayed_open(self):
-        import time
         from unittest.mock import Mock
-        for age, existing, expected in ((0,True,0),(3_000_000_000,False,0),(0,False,1)):
+        for remaining,existing,expected,reason in ((1,True,0,"app_already_open"),(-1,False,0,"app_launch_expired"),
+                                                 (1,False,1,None)):
             app=runner.TestDesktop()
             with patch.object(runner,"mac_claude_running",return_value=existing), \
+                    patch.object(runner.time,"time_ns",return_value=1_000_000_000), \
                     patch.object(runner.subprocess,"Popen",return_value=Mock()) as launch, patch("builtins.print"):
-                timestamp=time.time_ns()-age
+                timestamp=1_000_000_000+remaining
                 app.launch(timestamp)
                 app.launch(timestamp)
                 self.assertEqual(launch.call_count,expected)
                 if expected:
                     self.assertEqual(launch.call_args.args[0],[str(app.executable)])
+                else:
+                    self.assertEqual(app.ownership(),reason)
+
+    def test_inventory_cannot_launch_after_cutoff(self):
+        app=runner.TestDesktop()
+        with patch.object(runner.time,"time_ns",side_effect=[99,101]), \
+                patch.object(runner,"mac_claude_running",return_value=False), \
+                patch.object(runner.subprocess,"Popen") as launch:
+            app.launch(100)
+            launch.assert_not_called()
+            self.assertEqual(app.ownership(),"app_launch_expired")
 
     def test_only_request_normal_quit_of_live_direct_child_and_never_force(self):
         from unittest.mock import Mock
@@ -755,20 +895,72 @@ class AutomaticAcceptanceTests(unittest.TestCase):
         self.assertEqual(app.finish(),"unconfirmed")
 
     def test_automatic_verify_joins_app_ownership_with_network_and_preserves_failure(self):
-        for network, app, success, cause in [(None,"closed_owned",True,None),
-                        (None,"unconfirmed",False,"app_launch_unconfirmed"),
-                        (RuntimeError("sample"),"closed_owned",False,"verify_unconfirmed")]:
+        for network, launch, app, success, cause in [(None,"owned","closed_owned",True,None),
+                        (None,"app_already_open","unconfirmed",False,"app_already_open"),
+                        (None,"app_launch_expired","unconfirmed",False,"app_launch_expired"),
+                        (None,"app_launch_unconfirmed","unconfirmed",False,"app_launch_unconfirmed"),
+                        (RuntimeError("sample"),"owned","closed_owned",False,"verify_unconfirmed")]:
             with self.subTest(success=success,cause=cause), \
-                    patch.object(runner,"private_pipe_reply",return_value={"app":app}), \
+                    patch.object(runner,"private_pipe_reply",side_effect=[{"launch":launch},{"app":app}]), \
                     patch.object(runner,"verify",side_effect=network) as verify, \
                     patch.object(runner,"step_event") as event, patch("builtins.print") as output:
                 self.assertEqual(runner.automatic_verify(None,None,"utun7",2,None),success)
-                verify.call_args.kwargs["on_window"]()
+                verify.call_args.kwargs["on_window"](runner.time.monotonic()+1)
                 self.assertTrue(any(c.args[0].startswith("CC-APP launch ") for c in output.call_args_list))
                 if cause:
                     event.assert_called_with("verify","fail",cause=cause)
                 else:
                     event.assert_called_with("verify","pass")
+
+    def test_outcome_is_available_before_quitting_the_test_app(self):
+        with patch.object(runner,"verify"), patch.object(runner,"step_event") as event:
+            def reply(_deadline):
+                if event.call_args.args==("verify","started"):
+                    return {"launch":"owned"}
+                event.assert_called_with("verify","pass")
+                return {"app":"owned_wait"}
+            with patch.object(runner,"private_pipe_reply",side_effect=reply):
+                self.assertTrue(runner.automatic_verify(None,None,"utun7",2,None))
+
+    def test_progress_is_read_back_by_current_dashboard_before_final_receipt(self):
+        from unittest.mock import Mock
+        with tempfile.TemporaryDirectory() as folder, patch.object(runner,"ROOT",Path(folder).resolve()), \
+                patch.object(runtime,"find_sing_box",return_value="fixture"), contextlib.redirect_stdout(io.StringIO()):
+            model=runner.DashboardState()
+            model.job=model.start_job={"status":"running","action":"acceptance","text":[]}
+            with runner.DesktopReceipt() as receipt:
+                receipt.worker=Mock(returncode=None)
+                receipt.automatic=True
+                receipt.observe("READY — fixture")
+                def step(name,status,**details):
+                    receipt.observe("CC-STEP "+json.dumps(dict(step=name,status=status,**details)))
+                step("verify","started")
+                step("verify","window_closed")
+                model.start_receipt=receipt.path.name
+                pending=model.state()
+                self.assertIsNone(pending["assessment"])
+                self.assertTrue(pending["acceptance_progress"]["window_closed"])
+                receipt.observe("CC-APP-LAUNCH app_already_open")
+                step("verify","fail",cause="native_dns_unconfirmed")
+                step("stop","started")
+                step("stop","waiting_for_exit")
+                live=model.state()["acceptance_progress"]
+                self.assertEqual(live["app_launch"],"app_already_open")
+                self.assertEqual(live["checks"]["verify"]["status"],"fail")
+                self.assertEqual(live["checks"]["stop"]["status"],"incomplete")
+                self.assertTrue(live["waiting_for_exit"])
+                self.assertIsNone(live["ended_utc"])
+                step("stop","checking")
+                step("stop","pass")
+                self.assertFalse(model.state()["acceptance_progress"]["waiting_for_exit"])
+                self.assertEqual(model.state()["acceptance_progress"]["checks"]["stop"]["status"],"pass")
+            final=model.state()
+            self.assertIsNone(final["acceptance_progress"])
+            self.assertEqual(final["assessment_scope"],"current")
+            self.assertEqual([final["assessment"]["checks"][key]["status"] for key in ("verify","stop")],["fail","pass"])
+            self.assertEqual(list((Path(folder).resolve()/"logs").glob("*.json")),[receipt.path])
+            receipt.observe('CC-STEP {"step":"verify","status":"started"}')
+            self.assertEqual(json.loads(receipt.path.read_bytes()), final["assessment"])
 
     def test_automatic_gui_authorizes_once_and_returns_own_worker_receipt(self):
         from unittest.mock import Mock
@@ -889,3 +1081,153 @@ class AutomaticWorkerLifecycleTests(unittest.TestCase):
                 self.assertEqual(baseline.call_count,2)
                 net.terminate.assert_called_once()
                 self.assertEqual(events.call_args_list[-1].args,("stop","pass"))
+
+
+class FixRegressionTests(unittest.TestCase):
+    def test_vpn_check_restored_ignores_ephemeral_port_and_unrelated_routes(self):
+        from dataclasses import replace
+        identity = runtime.VPNIdentity("utun14", 25, "10.0.0.2", 110)
+        peer1 = runner.cfg.VpnPeer(32, "/fixture/vpn", "udp", "192.0.2.5", 41000, "198.51.100.9", 1194)
+        peer2 = runner.cfg.VpnPeer(32, "/fixture/vpn", "udp", "192.0.2.5", 41005, "198.51.100.9", 1194)
+        peer_diff = runner.cfg.VpnPeer(32, "/fixture/vpn", "udp", "192.0.2.5", 41005, "198.51.100.99", 1194)
+        plan1 = runner.cfg.VpnPlan("utun14", "en0", (peer1,), ("1.0.0.0/8",), baseline_routes=(("10.0.0.0/24", "en0", "U"),))
+        plan2 = replace(plan1, outer_peers=(peer2,), baseline_routes=(("10.0.0.0/24", "en0", "U"), ("169.254.0.0/16", "en0", "U")))
+        plan_bad = replace(plan1, outer_peers=(peer_diff,))
+        session = runner.VPNSession(identity, plan1, {}, "198.51.100.9")
+        with patch.object(runtime, "require_vpn"), patch.object(runner, "ordinary_ipv4", return_value="198.51.100.9"), \
+                patch.object(runner.cfg, "vpn_plan", return_value=plan2):
+            session.check_restored()
+        with patch.object(runtime, "require_vpn"), patch.object(runner, "ordinary_ipv4", return_value="198.51.100.9"), \
+                patch.object(runner.cfg, "vpn_plan", return_value=plan_bad):
+            with self.assertRaisesRegex(RuntimeError, "原 VPN"):
+                session.check_restored()
+
+    def test_windows_page_start_reuses_admitted_vpn_without_nodes_file(self):
+        from unittest.mock import Mock
+        vpn = runtime.WindowsVPN(
+            name="TunnelA", guid="00000000-0000-4000-8000-000000000009", index=9, address="10.8.0.2",
+            physical_indices=(3,), outer_addresses=(), tun_addresses=("172.19.0.1/30", "fdfe:dcba:9876::1/126"),
+            resolvers=("10.8.0.1",), baseline_routes=(), baseline_dns=(), baseline_interfaces=(),
+        )
+        with tempfile.TemporaryDirectory() as folder, \
+                patch.object(runner, "ROOT", Path(folder)), \
+                patch.object(runner.platform, "system", return_value="Windows"), \
+                patch.object(runtime, "find_sing_box", return_value=Path("sing-box.exe")), \
+                patch.object(runtime, "discover_nodes", return_value=([], [])), \
+                patch.object(runtime, "win_vpn_discover", return_value=vpn) as discover, \
+                patch.object(runtime, "win_vpn_verify_egress", return_value=True) as verify_egress, \
+                patch.object(runner, "page_start_check") as precheck, \
+                patch.object(runner, "windows_run", return_value=0) as start, \
+                contextlib.redirect_stdout(io.StringIO()):
+            self.assertEqual(runner.page_task("start"), 0)
+        discover.assert_called_once()
+        verify_egress.assert_called_once_with(vpn)
+        precheck.assert_called_once_with()
+        start.assert_called_once_with("start", vpn=vpn)
+
+    def test_read_win_vpn_payload_verifies_exact_snapshot(self):
+        from dataclasses import asdict
+        vpn = runtime.WindowsVPN(
+            name="TunnelA", guid="00000000-0000-4000-8000-000000000009", index=9, address="10.8.0.2",
+            physical_indices=(3,), outer_addresses=(), tun_addresses=("172.19.0.1/30", "fdfe:dcba:9876::1/126"),
+            resolvers=("10.8.0.1",), baseline_routes=((9, "0.0.0.0/1", "0.0.0.0", 2),),
+            baseline_dns=(), baseline_interfaces=(),
+        )
+        raw = json.dumps(asdict(vpn))
+        with patch.object(runtime, "win_vpn_discover", return_value=vpn):
+            self.assertEqual(runner.read_win_vpn_payload(raw), vpn)
+        tampered = json.dumps({**asdict(vpn), "address": "10.8.0.99"})
+        with patch.object(runtime, "win_vpn_discover", return_value=vpn), \
+                self.assertRaisesRegex(RuntimeError, "发生变化"):
+            runner.read_win_vpn_payload(tampered)
+
+    def test_dashboard_allows_manual_stop_while_acceptance_waits_for_exit(self):
+        from unittest.mock import Mock
+        model = runner.DashboardState()
+        model.job = {"action": "acceptance", "status": "running", "text": [], "prompt": None, "last_error": ""}
+        model.active = True
+        model.session_control = Mock()
+        with tempfile.TemporaryDirectory() as raw_folder:
+            folder = Path(raw_folder).resolve()
+            logs = folder / "logs"
+            logs.mkdir()
+            receipt = "health-20261207T000000Z-wait.json"
+            (logs / receipt).write_text(json.dumps({
+                "kind": "macos_desktop_progress",
+                "version": runner.VERSION,
+                "waiting_for_exit": False,
+            }), encoding="utf-8")
+            with patch.object(runner, "ROOT", folder), \
+                    patch.object(runner.platform, "system", return_value="Darwin"):
+                model.start_receipt = receipt
+                with self.assertRaisesRegex(ValueError, "请先完成"):
+                    model.action({"action": "verify", "confirmed": True})
+                with self.assertRaisesRegex(ValueError, "请先完成"):
+                    model.action({"action": "stop", "confirmed": True})
+                (logs / receipt).write_text(json.dumps({
+                    "kind": "macos_desktop_progress",
+                    "version": runner.VERSION,
+                    "waiting_for_exit": True,
+                }), encoding="utf-8")
+                with patch.object(runner.threading, "Thread") as th:
+                    model.action({"action": "stop", "confirmed": True})
+                    th.assert_called_once()
+
+    def test_dashboard_html_primary_one_click_and_stop_gate(self):
+        import re
+        html = runner.DASHBOARD_HTML
+        self.assertIn('id="session-acceptance"', html)
+        self.assertIn("一键检测并优化", html)
+        self.assertIn("一键检测并修复优化", html)
+        self.assertIn("仅检测出口（不启隔离）", html)
+        self.assertIn("waitingExit", html)
+        self.assertNotIn("一键验收并恢复", html)
+        sidebar = re.search(r'<aside class="primary".*?</aside>', html, re.S).group(0)
+        nav_pages = re.findall(r'data-page="([^"]+)"', sidebar)
+        self.assertEqual(nav_pages, ["overview", "ip", "claude", "history", "settings"])
+        self.assertIn("routeAliases", html)
+
+    def test_macos_stage_script_copies_clean_files_from_tcc_folder(self):
+        import subprocess
+        if sys.platform == "win32":
+            self.skipTest("POSIX shell staging test")
+        with tempfile.TemporaryDirectory() as raw:
+            root = Path(raw).resolve()
+            fake_home = root / "home"
+            downloads = fake_home / "Downloads" / "claude-care-oss"
+            (downloads / "core").mkdir(parents=True)
+            (downloads / "macos").mkdir(parents=True)
+            (downloads / "logs").mkdir(parents=True)
+            (downloads / "core" / "runner.py").write_text('VERSION = "9.9.9-test"\n', encoding="utf-8")
+            (downloads / "nodes.json").write_text('{"secret":"local"}\n', encoding="utf-8")
+            (downloads / "logs" / "private.json").write_text('{"secret":"log"}\n', encoding="utf-8")
+            stage_src = (Path(__file__).resolve().parent.parent / "macos" / "_stage.sh").read_text(encoding="utf-8")
+            (downloads / "macos" / "_stage.sh").write_text(stage_src, encoding="utf-8")
+            probe = downloads / "macos" / "probe.command"
+            probe.write_text('#!/bin/sh\nset -eu\n. "$(dirname "$0")/_stage.sh" "${1:-}"\npwd -P\n', encoding="utf-8")
+            probe.chmod(0o755)
+            staged = fake_home / "Library" / "Application Support" / "ClaudeCareOSS" / "9.9.9-test"
+            (staged / "logs").mkdir(parents=True)
+            (staged / "logs" / "existing.json").write_text("keep", encoding="utf-8")
+            env = {**os.environ, "HOME": str(fake_home)}
+            res = subprocess.run(["/bin/sh", str(probe)], capture_output=True, text=True, env=env, timeout=15, check=True)
+            self.assertEqual(res.stdout.strip(), str(staged))
+            self.assertTrue((staged / "core" / "runner.py").is_file())
+            self.assertFalse((staged / "nodes.json").exists())
+            self.assertFalse((staged / "logs" / "private.json").exists())
+            self.assertEqual((staged / "logs" / "existing.json").read_text(encoding="utf-8"), "keep")
+
+    def test_release_packager_excludes_private_artifacts_and_preserves_exec_bits(self):
+        import importlib.util
+        pkg_path = Path(__file__).resolve().parent.parent / "scripts" / "package_release.py"
+        spec = importlib.util.spec_from_file_location("package_release", pkg_path)
+        pkg = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(pkg)
+        with tempfile.TemporaryDirectory() as raw:
+            out = Path(raw).resolve() / "dist"
+            mac_zip, src_zip = pkg.build_releases(Path(__file__).resolve().parent.parent, out)
+            names = pkg.verify_archive(mac_zip, require_macos_exec=True)
+            pkg.verify_archive(src_zip, require_macos_exec=False)
+            self.assertTrue(any(n.endswith("macos/0-体检与一键优化.command") for n in names))
+            self.assertTrue(any(n.endswith("macos/_stage.sh") for n in names))
+            self.assertFalse(any("/logs/" in n or "/bin/" in n or n.endswith("/nodes.json") for n in names))

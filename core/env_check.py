@@ -1365,7 +1365,7 @@ def _matches_dns_reply(data, query):
     return pos == len(data)
 
 
-def _port53_exchange(domain, address, port, route_ok):
+def _port53_exchange(domain, address, port, route_ok, *, bind_socket=None):
     labels = domain.removesuffix(".").split(".")
     if (len(domain) > 254 or not all(re.fullmatch(r"[a-zA-Z0-9-]{1,63}", part) for part in labels)):
         return "source_error"
@@ -1378,9 +1378,11 @@ def _port53_exchange(domain, address, port, route_ok):
         with socket.socket(family, socket.SOCK_DGRAM) as sock:
             if not route_ok():
                 return "route_mismatch"
+            if bind_socket is not None:
+                bind_socket(sock)
             sock.settimeout(1.1)
             # UDP connect restricts replies to the selected numeric address and
-            # port. The socket uses normal OS routing, without an interface bind.
+            # port. Callers may additionally constrain the outgoing interface.
             sock.connect((str(address), port))
             for _ in range(2):
                 if not route_ok():
@@ -1674,7 +1676,7 @@ def _doh_records_status(records, pid, started, ended, interface):
     return _native_doh_status([(thread, msg) for _, thread, msg in records], pid, interface, first, last)
 
 
-def native_doh_evidence(pid, started, ended, interface, *, live=None, sources=None):
+def native_doh_evidence(pid, started, ended, interface, *, live=None, sources=None, lookback_since=None):
     """Bounded local log inspection. Raw logs, hosts, task IDs and PIDs are never saved."""
     if (platform.system() != "Darwin" or type(pid) is not int or pid <= 0
             or not isinstance(interface, str) or not re.fullmatch(r"utun\d+", interface)
@@ -1685,7 +1687,14 @@ def native_doh_evidence(pid, started, ended, interface, *, live=None, sources=No
             if live is not None:
                 sources["live"] = "invalid_probe"
         return "invalid_probe"
-    archived = _archived_doh_status(pid, started, ended, interface)
+    if lookback_since is None and live is not None:
+        candidate = getattr(live, "active_since", None)
+        if type(candidate) in (int, float):
+            lookback_since = candidate
+    if lookback_since is not None and (type(lookback_since) not in (int, float) or lookback_since > started):
+        lookback_since = None
+    archived = (_archived_doh_status(pid, started, ended, interface) if lookback_since is None
+                else _archived_doh_status(pid, started, ended, interface, lookback_since=lookback_since))
     if sources is not None:
         sources["archive"] = archived
     if live is None:
@@ -1713,10 +1722,11 @@ def native_doh_evidence(pid, started, ended, interface, *, live=None, sources=No
     return archived if streamed in missing_source and archived not in missing_source else streamed
 
 
-def _archived_doh_status(pid, started, ended, interface):
+def _archived_doh_status(pid, started, ended, interface, *, lookback_since=None):
     try:
+        context_start = started if lookback_since is None else max(lookback_since, started - NativeDNSLog.lookback)
         bounds = [datetime.datetime.fromtimestamp(t).strftime("%Y-%m-%d %H:%M:%S")
-                  for t in (started, ended + 1)]
+                  for t in (context_start, ended + 1)]
         cmd = ["/usr/bin/log", "show", "--style", "ndjson", "--info", "--debug",
                "--start", bounds[0], "--end", bounds[1], "--predicate", 'process == "mDNSResponder"']
         limit = 4 * 1024 * 1024
@@ -1733,7 +1743,7 @@ def _archived_doh_status(pid, started, ended, interface):
             finally:
                 timer.cancel()
                 timer.join()
-        events = []
+        records = []
         daemons = set()
         lines = raw.splitlines()
         if not lines or json.loads(lines[-1]) != {"count": len(lines) - 1, "finished": 1}:
@@ -1746,15 +1756,17 @@ def _archived_doh_status(pid, started, ended, interface):
                 continue
             timestamp = row["timestamp"]
             # Python 3.9 requires a colon in the numeric UTC offset.
-            stamp = datetime.datetime.fromisoformat(re.sub(r"([+-]\d\d)(\d\d)$", r"\1:\2", timestamp))
-            if started <= stamp.timestamp() <= ended:
+            stamp = datetime.datetime.fromisoformat(re.sub(r"([+-]\d\d)(\d\d)$", r"\1:\2", timestamp)).timestamp()
+            if context_start <= stamp <= ended:
                 daemons.add((row["bootUUID"], row["processID"]))
-                events.append((row["threadID"], row["eventMessage"]))
-        if not daemons:
+                records.append((stamp, row["threadID"], row["eventMessage"]))
+        if not any(started <= stamp <= ended for stamp, _, _ in records):
             return "request_unconfirmed"
         if len(daemons) != 1:
             return "ambiguous"
-        return _native_doh_status(events, pid, interface)
+        if lookback_since is None:
+            return _native_doh_status([(thread, msg) for _, thread, msg in records], pid, interface)
+        return _doh_records_status(sorted(records, key=lambda r: r[0]), pid, started, ended, interface)
     except (OSError, subprocess.SubprocessError):
         return "log_unavailable"
     except (OverflowError, TypeError, KeyError, ValueError):
@@ -1783,7 +1795,7 @@ class NativeDNSLog:
         if platform.system() != "Darwin":
             return self
         cmd = ["/usr/bin/log", "stream", "--style", "ndjson", "--level", "debug",
-               "--timeout", "90", "--predicate", 'process == "mDNSResponder"']
+               "--timeout", "180", "--predicate", 'process == "mDNSResponder"']
         try:
             self.proc = subprocess.Popen(_capture_command(cmd), stdin=subprocess.DEVNULL,
                                          stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
@@ -1902,7 +1914,7 @@ class NativeDNSLog:
         # the OS event clock, retaining original wall times for probe boundaries.
         ordered = sorted(self.records, key=lambda row: row[3])
         for left, right in zip(ordered, ordered[1:]):
-            if left[0] > right[0] or (left[3] == right[3] and left[1] != right[1]):
+            if left[0] - right[0] > 0.002 or (left[3] == right[3] and left[1] != right[1]):
                 return "log_incomplete", ()
         return "ok", tuple(row[:3] for row in ordered if first <= row[0] <= last)
 

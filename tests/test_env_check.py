@@ -74,6 +74,16 @@ class NativeDNSLogTests(unittest.TestCase):
         observer.proc.returncode = -9
         self.assertEqual(observer.read(1, 2), ("log_incomplete", ()))
 
+    def test_sub_millisecond_jitter_with_increasing_mach_clock_is_accepted(self):
+        first = self.event(2, machTimestamp=100, timestamp="2026-12-04 08:00:02.000500-0800")
+        second = self.event(2, machTimestamp=101, timestamp="2026-12-04 08:00:02.000200-0800")
+        observer = self.consume([first, second])
+        origin = observer.records[0][0]
+        observer.active_since, observer.active_until = origin - 1, origin + 5
+        status, rows = observer.read(origin, origin + 2)
+        self.assertEqual(status, "ok")
+        self.assertEqual(len(rows), 2)
+
 
 class Port53ProbeTests(unittest.TestCase):
     name = "care-abc.example.com"
@@ -449,6 +459,30 @@ class NativeDoHPathTests(unittest.TestCase):
         self.assertEqual(check(records + [{"eventType":"lossEvent"}]), "log_incomplete")
         self.assertEqual(check(records + [{**records[-1], "bootUUID":"another"}]), "ambiguous")
         self.assertEqual(check([]), "request_unconfirmed")
+
+    def test_archive_lookback_attributes_reused_connection_from_tun_start(self):
+        from unittest.mock import MagicMock
+        epoch = 1800000000
+        rows, _ = self.activity_events()
+        rows[15] = rows[15].replace("cache_hit=false", "reused=1, cache_hit=false")
+        del rows[3]  # remove debug ready marker; rely on activity + reused=1
+        stamps = []
+        # First socket-flow occurs 5 seconds before probe started (when TUN became active).
+        for idx, msg in enumerate(rows):
+            offset = -5 if idx == 0 else (idx * 0.05)
+            ts = env.datetime.datetime.fromtimestamp(epoch + offset, env.datetime.timezone.utc).isoformat()
+            stamps.append({"processImagePath": "/usr/sbin/mDNSResponder", "bootUUID": "boot", "processID": 2,
+                           "timestamp": ts, "threadID": 17, "eventMessage": msg})
+        end = {"count": len(stamps), "finished": 1}
+        def run_show(lookback):
+            stream = io.BytesIO(b"\n".join(json.dumps(x).encode() for x in [*stamps, end]))
+            proc = MagicMock()
+            proc.__enter__.return_value = proc
+            proc.stdout, proc.wait.return_value = stream, 0
+            with patch.object(env.subprocess, "Popen", return_value=proc):
+                return env._archived_doh_status(11, epoch, epoch + 3, "utun9", lookback_since=lookback)
+        self.assertEqual(run_show(None), "socket_before_missing")
+        self.assertEqual(run_show(epoch - 8), "tun_doh")
 
     def test_incomplete_sources_never_combine_and_conflicts_override_proof(self):
         with patch.object(env.platform, "system", return_value="Darwin"), \
@@ -1677,3 +1711,185 @@ class ProbePhaseTests(unittest.TestCase):
         self.assertEqual(dial.call_args.args[0], ("127.0.0.1", 39214))
         self.assertIn(b"GET /?format=json", b"".join(origin.writes))
         self.assertNotIn(b"Proxy-Authorization", b"".join(origin.writes))
+
+
+
+class WindowsVPNDiscoveryTests(unittest.TestCase):
+    """Synthetic routing compartments; no TUN, system route, or remote endpoint changes."""
+
+    @staticmethod
+    def snapshot(*, overlay=False, scoped=False, halves=True):
+        import runtime
+        def adapter(i, name, kind, physical=False):
+            return dict(i=i, n=name, g="{00000000-0000-4000-8000-%012d}" % i,
+                        t=kind, hw=physical, physical=physical, vms=False)
+        def route(i, prefix, hop="0.0.0.0", metric=2):
+            return dict(i=i, p=prefix, h=hop, m=metric)
+        a = [adapter(3, "Ethernet", 6, True), adapter(9, "隧道 A", 53)]
+        ips = [dict(i=3, a="192.168.10.5", p=24), dict(i=9, a="10.8.0.2", p=24)]
+        rs = [route(3, "0.0.0.0/0", "192.168.10.1", 25), route(3, "192.168.10.0/24"),
+              route(9, "10.8.0.0/24"), route(3, "fe80::/64", "::")]
+        broad = ["0.0.0.0/1", "128.0.0.0/1"] if halves else ["0.0.0.0/0"]
+        rs.extend(route(9, p) for p in broad)
+        best = [dict(to=to, i=9, a="10.8.0.2", p=broad[-1] if k else broad[0])
+                for k, to in enumerate(("1.1.1.1", "208.67.222.222"))]
+        data = dict(adapters=a, ips=ips, routes=rs, ifs=[dict(i=3, family=2, metric=10),
+            dict(i=9, family=2, metric=5)], dns=[dict(i=9, family=2, servers=["10.8.0.1"])],
+            native=[], selected=best[:], scoped=best[:] if scoped or overlay else [])
+        if overlay:
+            a.append(adapter(19, "ClaudeCare", 53))
+            ips.extend((dict(i=19, a="172.19.0.1", p=30), dict(i=19, a="fdfe:dcba:9876::1", p=126)))
+            data["ifs"].append(dict(i=19, family=2, metric=0))
+            data["dns"].append(dict(i=19, family=2, servers=["172.19.0.2"]))
+            for base, hop in (("0.0.0.0/0", "0.0.0.0"), ("::/0", "::")):
+                rs.extend(route(19, str(n), hop) for n in runtime.ipaddress.ip_network(base).subnets(new_prefix=2))
+            rs.append(route(19, "10.8.0.1/32"))
+            data["selected"] = [dict(to=r["to"], i=19, a="172.19.0.1", p=p)
+                                for r, p in zip(best, ("0.0.0.0/2", "192.0.0.0/2"))]
+            data["selected"].append(dict(to="2606:4700:4700::1111", i=19, a="fdfe:dcba:9876::1", p="::/2"))
+        return data
+
+    def test_route_identity_and_metrics_cover_both_halves_without_product_names(self):
+        import runtime
+        for kind, halves in ((53, True), (131, False), (23, False)):
+            data = self.snapshot(halves=halves)
+            data["adapters"][1].update(t=kind, n="本机 隧道 %d" % kind)
+            query = Mock(return_value=json.dumps(data))
+            plan = runtime.win_vpn_discover(query=query)
+            self.assertEqual((plan.index, plan.address, plan.physical_indices), (9, "10.8.0.2", (3,)))
+            self.assertEqual(plan.resolvers, ("10.8.0.1",))
+            self.assertEqual(query.call_args.kwargs["variables"]["CARE_VPN_PROJECT_INDEX"], "0")
+            self.assertIn("Find-NetRoute -RemoteIPAddress", query.call_args.args[0])
+        equal = self.snapshot(halves=False)
+        equal["routes"][0]["m"] = 2
+        equal["ifs"][0]["metric"] = 5
+        with self.assertRaisesRegex(RuntimeError, "优先级"):
+            runtime._win_vpn_plan(equal)
+
+    def test_ambiguous_physical_hyperv_loopback_and_split_routes_fail_closed(self):
+        import runtime
+        def wrong_port(d): d["selected"][1]["i"] = 3
+        def unknown_source(d): d["ips"][1]["a"] = "10.8.0.3"
+        def vms(d): d["adapters"][1]["vms"] = True
+        def ethernet(d): d["adapters"][1]["t"] = 6
+        def loopback(d): d["adapters"][1]["t"] = 24
+        def physical(d): d["adapters"][1]["physical"] = True
+        def project(d): d["adapters"][1]["n"] = "ClaudeCare"
+        def split(d): d["routes"].pop()
+        def missing_underlay(d): d["routes"].pop(0)
+        def duplicate(d): d["adapters"].append({**d["adapters"][1], "i": 11})
+        for edit in (wrong_port, unknown_source, vms, ethernet, loopback, physical, project, split,
+                     missing_underlay, duplicate):
+            with self.subTest(edit=edit.__name__):
+                data = self.snapshot()
+                edit(data)
+                with self.assertRaises(RuntimeError):
+                    runtime._win_vpn_plan(data)
+
+    def test_only_numerically_identified_native_outer_can_remain_on_physical_interface(self):
+        import runtime
+        data = self.snapshot()
+        data["routes"].append(dict(i=3, p="9.9.9.9/32", h="192.168.10.1", m=1))
+        for native in ([], [dict(n="another", remote="9.9.9.9")],
+                       [dict(n="隧道 A", remote="vpn.example.invalid")]):
+            data["native"] = native
+            with self.assertRaisesRegex(RuntimeError, "公网路由"):
+                runtime._win_vpn_plan(data)
+        data["native"] = [dict(n="隧道 A", remote="9.9.9.9")]
+        data["adapters"][1]["t"] = 6
+        self.assertEqual(runtime._win_vpn_plan(data).outer_addresses, ("9.9.9.9",))
+        for prefix in ("8.8.8.8/32", "64.0.0.0/2", "2000::/3"):
+            d = self.snapshot()
+            d["routes"].append(dict(i=3, p=prefix, h="::" if ":" in prefix else "192.168.10.1", m=1))
+            with self.assertRaisesRegex(RuntimeError, "公网路由"):
+                runtime._win_vpn_plan(d)
+
+    def test_stable_nonproject_baseline_addresses_overlay_routes_and_switches(self):
+        import runtime
+        base = runtime._win_vpn_plan(self.snapshot())
+        good = self.snapshot(overlay=True)
+        query = Mock(return_value=json.dumps(good))
+        self.assertEqual(runtime.win_vpn_revalidate(base, overlay_index=19, query=query), base)
+        self.assertEqual(query.call_args.kwargs["variables"], dict(CARE_VPN_BOUND_INDEX="9", CARE_VPN_PROJECT_INDEX="19"))
+        def drop_dns_route(d): d["routes"].pop()
+        def wrong_ipv6(d): d["selected"][-1]["i"] = 3
+        def switched(d): d["adapters"][1]["g"] = "{00000000-0000-4000-8000-000000000333}"
+        def change_underlay(d): d["adapters"][0]["g"] = "{00000000-0000-4000-8000-000000000444}"
+        def change_dns(d): d["dns"][0]["servers"].append("10.8.0.8")
+        def new_gateway(d): d["routes"][0]["h"] = "192.168.10.250"
+        def changed_tun(d): d["ips"][-1]["a"] = "fd00::1"
+        for edit in (drop_dns_route, wrong_ipv6, switched, change_underlay, change_dns, new_gateway, changed_tun):
+            with self.subTest(edit=edit.__name__):
+                d = self.snapshot(overlay=True)
+                edit(d)
+                with self.assertRaises(RuntimeError):
+                    runtime.win_vpn_revalidate(base, overlay_index=19, query=Mock(return_value=json.dumps(d)))
+        d = self.snapshot()
+        d["routes"].append(dict(i=9, p="172.19.0.0/16", h="0.0.0.0", m=0))
+        self.assertEqual(runtime._win_vpn_plan(d).tun_addresses[0], "10.242.203.1/30")
+
+    def test_binding_source_tls_peer_and_egress_are_independent_evidence(self):
+        import struct
+        import runtime
+        plan = runtime._win_vpn_plan(self.snapshot())
+        raw, tls = unittest.mock.MagicMock(), unittest.mock.MagicMock()
+        raw.__enter__.return_value = raw
+        raw.getsockopt.return_value = struct.pack("!I", plan.index)
+        raw.getsockname.return_value = (plan.address, 42000)
+        tls.__enter__.return_value = tls
+        tls.recv.side_effect = [b"HTTP/1.0 200 OK\r\n\r\nip=1.1.1.1\n", b""]
+        with patch.object(runtime.socket, "socket", return_value=raw), \
+                patch.object(runtime.ssl, "create_default_context") as context:
+            context.return_value.wrap_socket.return_value = tls
+            self.assertEqual(runtime._win_trace(plan), ("1.1.1.1", plan.address))
+            raw.bind.assert_called_once_with((plan.address, 0))
+            raw.setsockopt.assert_called_once_with(runtime.socket.IPPROTO_IP, getattr(runtime.socket, "IP_UNICAST_IF", 31),
+                                                   struct.pack("!I",plan.index))
+            raw.connect.assert_called_once_with(("1.1.1.1", 443))
+            context.return_value.wrap_socket.assert_called_once_with(raw, server_hostname="one.one.one.one",
+                                                                    do_handshake_on_connect=False)
+        for origin, source, ok in (("1.1.1.1", plan.address, True), ("9.9.9.9", plan.address, False),
+                                   ("1.1.1.1", "192.168.10.5", False)):
+            with patch.object(runtime, "win_vpn_revalidate") as identity, \
+                    patch.object(runtime, "_win_trace", side_effect=[("1.1.1.1",plan.address),(origin,source)]):
+                if ok:
+                    self.assertTrue(runtime.win_vpn_verify_egress(plan))
+                    self.assertEqual(identity.call_count, 2)
+                else:
+                    with self.assertRaises(RuntimeError): runtime.win_vpn_verify_egress(plan)
+
+    def test_local_overview_distinguishes_ready_opaque_split_unknown_and_failed_reads(self):
+        import runtime
+        def classify(data):
+            with patch.object(runtime, "_win_trace", side_effect=AssertionError("no network probe")):
+                public = runtime.win_connection_overview(query=Mock(return_value=json.dumps(data)))
+            self.assertEqual(set(public), {"state", "message", "can_preflight"})
+            self.assertEqual(public["can_preflight"], public["state"] == "preflight_ready")
+            for private in ("隧道 A", "192.168.", "10.8.0.", "208.67.", "secret.example"):
+                self.assertNotIn(private, json.dumps(public, ensure_ascii=False))
+            return public["state"]
+        self.assertEqual(classify(self.snapshot()), "preflight_ready")
+        opaque = self.snapshot()
+        opaque["routes"].append(dict(i=3,p="9.9.9.9/32",h="192.168.10.1",m=1))
+        self.assertEqual(classify(opaque), "full_unverified")
+        scoped = self.snapshot()
+        scoped["adapters"][1]["n"] = "secret.example"
+        for row in scoped["selected"]:
+            row.update(i=3, a="192.168.10.5", p="0.0.0.0/0")
+        scoped["routes"] = scoped["routes"][:4]
+        self.assertEqual(classify(scoped), "unconfirmed")
+        scoped["routes"].append(dict(i=9,p="172.21.0.0/16",h="10.8.0.1",m=2))
+        self.assertEqual(classify(scoped), "split")
+        scoped["adapters"].pop()
+        self.assertEqual(classify(scoped), "no_interface")
+        self.assertEqual(classify({"selected": []}), "query_error")
+        q = Mock(side_effect=RuntimeError("secret.example"))
+        self.assertNotIn("secret.example", str(runtime.win_connection_overview(query=q)))
+
+    @unittest.skipUnless(sys.platform == "win32", "requires the Windows network cmdlets")
+    def test_actual_windows_snapshot_reads_only_current_compartment(self):
+        import runtime
+        data = runtime._win_vpn_read()
+        self.assertTrue(data["adapters"])
+        self.assertEqual({r["to"] for r in data["selected"]}, {"1.1.1.1", "208.67.222.222"})
+        self.assertTrue(all(r["i"] > 0 and r["a"] for r in data["selected"]))

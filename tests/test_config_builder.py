@@ -29,6 +29,30 @@ def build(mode=cfg.NORMAL, system="Darwin", data=None):
 
 
 class PolicyTests(unittest.TestCase):
+    def test_windows_health_preserves_node_readiness_without_claiming_isolation(self):
+        node = example()
+        configured = copy.deepcopy(node)
+        configured["outbounds"][0]["server"] = "proxy.example"
+        for settings, state in ((node, "placeholder"), (configured, "configured"), ({}, "invalid")):
+            with self.subTest(state=state), tempfile.TemporaryDirectory() as tmp, \
+                    patch.object(runner, "ROOT", Path(tmp)), patch.object(runner.env, "report", return_value={}), \
+                    patch.object(runner.platform, "system", return_value="Windows"), \
+                    patch.object(runner, "local_connection_preview", return_value={"state": "unconfirmed"}), \
+                    patch.object(runner.runtime, "find_sing_box", return_value="unused"), \
+                    patch.object(runner, "syntax_check"), patch("builtins.print"):
+                if state == "invalid":
+                    with self.assertRaises(ValueError):
+                        runner.check(settings, save=True)
+                else:
+                    runner.check(settings, save=True)
+                report, = (Path(tmp) / "logs").glob("health-*.json")
+                saved = json.loads(report.read_bytes())
+                self.assertEqual(saved["workbench_version"], runner.VERSION)
+                self.assertEqual(saved["local_connection"], {"state": "unconfirmed"})
+                self.assertEqual(saved["desktop_preflight"], {"node_config": state,
+                                 "node_connectivity": "untested", "isolation_action": "none"})
+                self.assertNotIn("proxy.example", report.read_text(encoding="utf-8"))
+
     def test_bundle_match(self):
         rules = build()["route"]["rules"]
         matcher = next(r["process_path_regex"] for r in rules if "clash_mode" in r)
@@ -436,7 +460,8 @@ class VerifyTests(unittest.TestCase):
         self.obs.dns_seen.is_set.return_value = False
         self.native.status = "no_record"
         live = Mock()
-        def opened():
+        def opened(deadline):
+            self.assertGreater(deadline, runner.time.monotonic())
             self.native.wait_result.assert_called_once()
             self.assertLessEqual(self.native.wait_result.call_args.args[0], 0.5)
             self.obs.count += 1
@@ -556,7 +581,8 @@ class VerifyTests(unittest.TestCase):
             return started
         self.capture.begin_window.side_effect = begin_window
         self.capture.request_stop.side_effect = lambda _: ordered.append("capture.cutoff")
-        def launch():
+        def launch(deadline):
+            self.assertGreater(deadline, runner.time.monotonic())
             ordered.append("launch")
             self.obs.count += 1
         self.assertIn("PASS", runner.verify(self.api, self.obs, "utun8", 9, lambda _: None, on_window=launch))
@@ -610,7 +636,8 @@ class VerifyTests(unittest.TestCase):
         trigger = Mock()
         with self.assertRaises(runner.VerifyEvidenceError) as error:
             runner.verify(self.api, self.obs, "utun8", 9, lambda _: None, on_window=trigger)
-        trigger.assert_called_once_with()
+        trigger.assert_called_once()
+        self.assertIsInstance(trigger.call_args.args[0], (int, float))
         self.assertEqual(error.exception.cause, "claude_sample_missing")
         self.api.switch.assert_called_with(cfg.NORMAL)
 
@@ -764,6 +791,32 @@ class VpnOverlayTests(unittest.TestCase):
                                 baseline_routes=tuple((str(n), i, f) for n, i, f in self.v4 + self.v6))
         self.node = dict(type="http", server="127.0.0.1", server_port=43123,
                          username="fixture", password="fixture")
+
+    def test_only_completed_preflight_writes_evidence_when_requested(self):
+        identity = runner.runtime.VPNIdentity("utun7", 7, "192.0.2.18", 1)
+        with tempfile.TemporaryDirectory() as tmp, patch.object(runner, "ROOT", Path(tmp).resolve()), \
+                patch.object(cfg, "vpn_plan", return_value=self.plan), patch.object(runner.runtime, "find_sing_box"), \
+                patch.object(env, "probe_node", return_value="192.0.2.56"), \
+                patch.object(runner, "ordinary_ipv4", return_value="192.0.2.56"), \
+                patch.object(env, "resolver_view", return_value={}), \
+                patch.object(env, "default_resolvers", return_value=["192.0.2.53"]), \
+                patch.object(runner.socket, "if_nameindex", return_value=[(7, "utun7")]), \
+                patch.object(runner, "syntax_check"), patch.object(runner.runtime, "require_vpn"), \
+                patch.object(cfg, "check_vpn_transport") as transport, patch("builtins.print"):
+            folder = runner.ROOT / "logs"
+            runner.vpn_preflight(identity, self.node)
+            self.assertFalse(folder.exists())
+            transport.side_effect = RuntimeError("original tunnel changed")
+            with self.assertRaises(RuntimeError):
+                runner.vpn_preflight(identity, self.node, save=True)
+            self.assertFalse(folder.exists())
+            transport.side_effect = None
+            runner.vpn_preflight(identity, self.node, save=True)
+            (report,) = folder.glob("health-*.json")
+            saved = json.loads(report.read_bytes())
+            self.assertIsNotNone(runner.DashboardState.preflight_time(saved))
+            for private in ("fixture", identity.address, "192.0.2.56"):
+                self.assertNotIn(private, json.dumps(saved))
 
     def test_narrow_full_tunnel_layout_and_address_conflict(self):
         self.assertEqual(cfg._layout("utun7", self.v4, self.v6), ("en2", {cfg.DOH_IP}))
@@ -1093,6 +1146,34 @@ class SameBridgeStartupTests(unittest.TestCase):
 
 
 class CurrentDesktopReportTests(unittest.TestCase):
+    def test_preflight_is_a_timestamped_historical_observation(self):
+        base = {"kind": "macos_existing_vpn_preflight", "version": runner.VERSION,
+                "ipv4_https_and_ordinary_egress_match": True, "outer_transport_verified": True,
+                "original_vpn_scoped_routes_verified": True, "syntax_checked": [cfg.NORMAL, cfg.TEST],
+                "at_utc": "2020-02-03T04:05:06.120+00:00", "interface": "private-fixture"}
+        with tempfile.TemporaryDirectory() as tmp, patch.object(runner, "ROOT", Path(tmp).resolve()), \
+                patch.object(runner.platform, "system", return_value="Darwin"):
+            model = runner.DashboardState()
+            history = model.logs()
+            for i, diff in enumerate(({"version": "old"}, {"outer_transport_verified": 1},
+                                      {"ipv4_https_and_ordinary_egress_match": False},
+                                      {"original_vpn_scoped_routes_verified": None},
+                                      {"syntax_checked": [cfg.NORMAL, cfg.NORMAL]},
+                                      {"at_utc": "2020-02-03"}, {"at_utc": "2020-02-31T00:00:00Z"},
+                                      {"at_utc": "2999-01-01T00:00:00Z"})):
+                (history / f"health-20200203T040507Z-{i}.json").write_text(json.dumps({**base, **diff}))
+            self.assertIsNone(model.state()["vpn_preflight"])
+            # Multiple runs can be saved within one second; filenames use random suffixes.
+            (history / "health-20200203T040506Z-aaa.json").write_text(json.dumps(base))
+            older = {**base, "at_utc": "2020-02-03T04:05:06Z"}
+            (history / "health-20200203T040506Z-zzz.json").write_text(json.dumps(older))
+            for i in range(100):
+                (history / f"health-20200206T120000Z-{i}.json").write_text('{"kind":"health"}')
+            state = model.state()
+            self.assertEqual(state["vpn_preflight"], {"status": "pass", "at_utc": "2020-02-03T04:05:06.120000+00:00"})
+            self.assertIsNone(state["assessment"])
+            self.assertEqual(len(state["history"]), 100)
+            self.assertEqual(state["vpn_preflight"], model.state()["vpn_preflight"])
     def test_dashboard_binds_exact_report_across_overlapping_versions(self):
         reports = {
             "old": {"kind":"macos_desktop_execution","version":"old"},
@@ -1160,3 +1241,95 @@ class BridgePipeTests(unittest.TestCase):
                 thread.join(4)
             self.assertFalse(thread.is_alive())
             self.assertEqual(comparison.summary()["status"], "pass")
+
+
+class WindowsVpnConfigTests(unittest.TestCase):
+    def setUp(self):
+        from types import SimpleNamespace
+        self.vpn = SimpleNamespace(name="现有隧道 Example", address="10.8.0.2",
+                                   tun_addresses=("172.19.0.1/30", "fdfe:dcba:9876::1/126"),
+                                   resolvers=("10.8.0.1", "fd00::53"), outer_addresses=("192.0.2.1",))
+
+    def build(self, mode=cfg.NORMAL):
+        return cfg.build_windows_vpn(mode, 19090, "fixture", "ClaudeCare", self.vpn)
+
+    def test_only_pinned_dialers_even_for_non_claude_and_dns(self):
+        for mode in (cfg.NORMAL, cfg.TEST):
+            config = self.build(mode)
+            self.assertEqual(config["experimental"]["clash_api"]["default_mode"], mode)
+            self.assertEqual(config["route"]["final"], "vpn-default")
+            self.assertEqual(config["outbounds"], [
+                {"tag": tag, "type": "direct", "bind_interface": self.vpn.name, "inet4_bind_address": self.vpn.address}
+                for tag in (cfg.NODE, "vpn-default")
+            ])
+            dns = config["dns"]
+            self.assertEqual([s["tag"] for s in dns["servers"]], ["vpn-dns"])
+            self.assertEqual(dns["final"], config["route"]["default_domain_resolver"])
+            self.assertEqual(dns["final"], "vpn-dns")
+            self.assertEqual(dns["strategy"], "ipv4_only")
+            self.assertTrue(dns["disable_cache"])
+            server = dns["servers"][0]
+            self.assertEqual((server["type"], server["detour"], server["server"]), ("https", "vpn-default", cfg.DOH_IP))
+            self.assertTrue(server["tls"]["enabled"])
+            self.assertFalse(server["tls"].get("insecure"))
+            self.assertEqual(dns["rules"], [
+                {"process_name": ["Claude.exe"], "clash_mode": cfg.NORMAL, "action": "route", "server": "vpn-dns"},
+                {"process_name": ["Claude.exe"], "action": "reject"},
+            ])
+
+    def test_claude_reject_evidence_ipv6_and_unknown_mode_fail_closed(self):
+        config = self.build()
+        rules = config["route"]["rules"]
+        self.assertEqual(rules[:4], [
+            {"protocol": "dns", "action": "hijack-dns"}, {"port": 53, "action": "hijack-dns"},
+            {"inbound": ["isolated"], "action": "sniff"}, {"protocol": "dns", "action": "hijack-dns"},
+        ])
+        app = {"process_name": ["Claude.exe"]}
+        self.assertEqual([r for r in rules if "process_name" in r], [
+            {**app, "clash_mode": cfg.TEST, "network": "tcp", "port": 443, "action": "reject"},
+            {**app, "clash_mode": cfg.TEST, "action": "reject"},
+            {**app, "clash_mode": cfg.NORMAL, "action": "route", "outbound": cfg.NODE},
+            {**app, "action": "reject"},
+        ])
+        active = next(i for i, rule in enumerate(rules) if rule.get("outbound") == cfg.NODE)
+        self.assertIn({"ip_version": 6, "action": "reject"}, rules[:active])
+        self.assertIn({"process_path_regex": [".+"], "invert": True, "action": "reject"}, rules)
+        # Existing lifecycle code discovers its log evidence using this rule.
+        self.assertIsNotNone(runner.Observations(config).reject)
+
+    def test_custom_tun_routes_and_existing_outer_exception(self):
+        tun = self.build()["inbounds"][0]
+        self.assertTrue(tun["auto_route"] and tun["strict_route"])
+        self.assertEqual(tun["address"], list(self.vpn.tun_addresses))
+        self.assertEqual(tun["route_address"], [
+            "0.0.0.0/2", "64.0.0.0/2", "128.0.0.0/2", "192.0.0.0/2",
+            "::/2", "4000::/2", "8000::/2", "c000::/2", "10.8.0.1/32", "fd00::53/128",
+        ])
+        self.assertNotIn(self.vpn.outer_addresses[0] + "/32", tun["route_address"])
+
+    def test_rejects_conflicting_or_unusable_bindings_and_resolvers(self):
+        for key, value in [
+            ("name", "claudecare"), ("name", "bad\nname"), ("address", "0.0.0.0"),
+            ("address", "127.0.0.1"), ("address", "169.254.23.5"), ("address", "224.1.1.1"),
+            ("address", "172.19.0.2"), ("address", "::1"),
+            ("tun_addresses", ("203.0.113.1/30", "fd00::1/126")),
+            ("tun_addresses", ("172.19.0.2/30", "fd00::1/126")),
+            ("tun_addresses", ("172.19.0.1/30", "2001:db8::1/126")),
+            ("resolvers", ("127.0.0.1",)), ("resolvers", ("fe80::1%12",)),
+            ("resolvers", ("172.19.0.2",)), ("resolvers", (self.vpn.address,)),
+            ("resolvers", self.vpn.outer_addresses), ("outer_addresses", (cfg.DOH_IP,)),
+        ]:
+            with self.subTest(key=key, value=value), patch.object(self.vpn, key, value):
+                with self.assertRaises(ValueError):
+                    self.build()
+        with self.assertRaises(ValueError):
+            self.build("unrecognized-mode")
+
+    def test_real_sing_box_check_both_modes(self):
+        try:
+            exe = env.binary()
+        except ValueError:
+            self.skipTest("未安装 sing-box")
+        for mode in (cfg.NORMAL, cfg.TEST):
+            with self.subTest(mode=mode):
+                runner.syntax_check(exe, self.build(mode), None)

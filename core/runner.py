@@ -3,6 +3,7 @@
 import argparse
 import base64
 import ctypes
+import datetime
 import errno
 from dataclasses import asdict, dataclass
 import hashlib
@@ -39,7 +40,7 @@ import config_builder as cfg
 import env_check as env
 
 ROOT = CORE.parent
-VERSION = "1.0.0"
+VERSION = "1.0.1-rc4.5"
 STATE = Path("/var/run/claude-care-oss")
 CONTROL = STATE / "control.sock"
 
@@ -55,6 +56,21 @@ def syntax_check(exe, config, folder):
 
 def check(nodes, save=False):
     data = env.report(nodes)
+    if platform.system() in ("Darwin", "Windows"):
+        data["workbench_version"] = VERSION
+        data["local_connection"] = local_connection_preview()
+    if platform.system() == "Windows":
+        try:
+            server = cfg.select_node(nodes)["server"].strip().lower().rstrip(".")
+            node_config = "placeholder" if server.endswith(".invalid") else "configured"
+        except (ValueError, TypeError):
+            node_config = "invalid"
+        data["desktop_preflight"] = {"node_config": node_config, "node_connectivity": "untested",
+                                     "isolation_action": "none"}
+        message = {"placeholder": "当前是占位节点，配置校验仅检查模板语法。",
+                   "configured": "已读取节点配置，节点连通性需在「Claude 设置」验证。",
+                   "invalid": "本地节点配置无效，请检查所选节点。"}
+        print("Windows 桌面体检：" + message[node_config] + "体检不会启动隔离。")
     if save:
         path = env.write_report(data, ROOT / "logs")
         if json.loads(path.read_bytes()) != data:
@@ -365,6 +381,8 @@ def verify(api, obs, tun, index, inform, vpn=None, *, on_window=None, dns_log=No
                     sample["capture_alive"] = capture.proc.poll() is None if vpn is None else capture.alive()
                     capture.request_stop(end)
                 finally:
+                    if on_window is not None and wall_deadline is not None:
+                        step_event("verify", "window_closed")
                     obs.end_dns()
                     try:
                         if vpn is not None:
@@ -412,13 +430,13 @@ def verify(api, obs, tun, index, inform, vpn=None, *, on_window=None, dns_log=No
             if on_window is None:
                 inform("验收窗口已开始，请在 Claude 中重新加载页面。采样接口 " + ", ".join(names))
             else:
-                inform("验收窗口已开始，正在观察本次启动的 Claude 请求。")
+                inform("验收窗口已开始，正在请求启动本轮测试用 Claude。")
                 if vpn is not None:
                     # Give the system lookup a head start before launching the app's
                     # concurrent lookups. Both checks share the original deadline.
                     native.wait_result(min(0.5, max(0, deadline - time.monotonic() - 2)))
                 require_time()
-                on_window()
+                on_window(deadline)
             require_time()
             wire_reply = env.port53_probe(wire_name, tun)
             require_time()
@@ -605,13 +623,21 @@ def receive_session_peer(channel):
 def serve(server, child, api, obs, tun, index, vpn=None, session_control=None, *, restore_when_idle=False):
     lost = False
     blocked = False
+    waiting_for_exit = False
     next_route_check = time.monotonic() + 3
     while child.poll() is None:
         if restore_when_idle:
             # An incomplete process inventory cannot authorize removing the TUN.
             try:
                 if not mac_claude_running():
+                    if waiting_for_exit:
+                        step_event("stop", "checking")
                     return None
+                if not waiting_for_exit:
+                    waiting_for_exit = True
+                    step_event("stop", "waiting_for_exit")
+                    with contextlib.suppress(OSError):
+                        print("Claude 仍在运行。请保存工作并按 ⌘Q 退出，工作台会自动继续恢复。", flush=True)
             except (OSError, subprocess.SubprocessError):
                 pass
         if vpn is not None and not lost:
@@ -628,7 +654,10 @@ def serve(server, child, api, obs, tun, index, vpn=None, session_control=None, *
                 api.drain_claude()
                 blocked = True
                 with contextlib.suppress(OSError):
-                    print("原 VPN 或用户态代理已失效。请退出 Claude 并执行第 3 步。", flush=True)
+                    if restore_when_idle:
+                        print("原 VPN 或代理的连接核对失败。请保持原 VPN 在线；Claude 退出后会自动核对恢复。", flush=True)
+                    else:
+                        print("原 VPN 或用户态代理已失效。请退出 Claude 并执行第 3 步。", flush=True)
             except (ValueError, RuntimeError, OSError, http.client.HTTPException):
                 pass  # Keep the TUN online and keep retrying the lockout.
         if session_control is not None:
@@ -693,6 +722,10 @@ def mac_claude_running():
     return any(line.strip().startswith(cfg.APP) for line in inventory.splitlines())
 
 
+class ClaudeAlreadyOpen(RuntimeError):
+    pass
+
+
 def wait_for_claude_exit(inform=print):
     if not mac_claude_running():
         return
@@ -700,7 +733,7 @@ def wait_for_claude_exit(inform=print):
     deadline = time.monotonic() + 300
     while mac_claude_running():
         if time.monotonic() >= deadline:
-            raise RuntimeError("等待 Claude 退出超时。请完全退出 Claude 后重新执行本次操作。")
+            raise ClaudeAlreadyOpen("已有 Claude 会话仍在运行，本次操作在创建 TUN 前取消。")
         time.sleep(0.5)
 
 
@@ -731,6 +764,7 @@ function run(args) {
 
     def __init__(self):
         self.child = None
+        self.launch_status = "app_launch_unconfirmed"
         self.attempted = False
 
     def preflight(self):
@@ -741,13 +775,23 @@ function run(args) {
         if result.returncode:
             raise RuntimeError("无法验证 Claude Desktop 的签名，本次未启动")
 
-    def launch(self, sent_ns):
+    def launch(self, expires_ns):
         if self.attempted:
             return
         self.attempted = True
-        age = time.time_ns() - sent_ns
-        if not 0 <= age <= 2_000_000_000 or mac_claude_running():
-            print("采样窗口已变化或 Claude 已由其他会话打开，跳过测试启动。", flush=True)
+        def fresh():
+            return 0 < expires_ns - time.time_ns() <= 2_000_000_000
+        if not fresh():
+            self.launch_status = "app_launch_expired"
+        elif mac_claude_running():
+            self.launch_status = "app_already_open"
+        elif not fresh():  # The process inventory can outlive the launch window.
+            self.launch_status = "app_launch_expired"
+        if self.launch_status == "app_launch_expired":
+            print("本轮启动信号已超时，已取消测试启动，将自动核对恢复。", flush=True)
+            return
+        if self.launch_status == "app_already_open":
+            print("检测到已有 Claude 会话，保留该会话。本轮不会启动第二个 Claude。", flush=True)
             return
         # A direct child gives us a kernel-owned PID. LaunchServices open -a can attach
         # to a concurrently opened user session and cannot prove the same ownership.
@@ -755,6 +799,11 @@ function run(args) {
                                       stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
                                       stderr=subprocess.DEVNULL, start_new_session=True)
         print("已启动本次测试用 Claude，正在等待它自己的网络请求。", flush=True)
+
+    def ownership(self):
+        if self.child is not None and self.child.poll() is None and env.pid_path(self.child.pid) == str(self.executable):
+            return "owned"
+        return self.launch_status
 
     def finish(self):
         if self.child is None or self.child.poll() is not None or env.pid_path(self.child.pid) != str(self.executable):
@@ -775,8 +824,12 @@ function run(args) {
 
 def automatic_verify(api, obs, tun, index, vpn, *, dns_log=None):
     step_event("verify", "started")
-    def open_test_app():
-        print("CC-APP launch " + str(time.time_ns()), flush=True)
+    def open_test_app(deadline):
+        # Wall time is shared by both processes on all supported Python versions.
+        now_ns = time.time_ns()
+        remaining = min(2.0, deadline - time.monotonic())
+        expires = now_ns + int(remaining * 1_000_000_000)
+        print("CC-APP launch " + str(expires), flush=True)
     cause = None
     try:
         verify(api, obs, tun, index, lambda s: print(s, flush=True), vpn, on_window=open_test_app, dns_log=dns_log)
@@ -784,6 +837,20 @@ def automatic_verify(api, obs, tun, index, vpn, *, dns_log=None):
         cause = getattr(exc, "cause", "verify_unconfirmed")
         with contextlib.suppress(OSError):
             print(f"本次十秒验收未通过：{exc}", flush=True)
+    print("CC-APP inspect", flush=True)
+    try:
+        launch = private_pipe_reply(time.monotonic() + 3).get("launch")
+    except (OSError, RuntimeError, ValueError):
+        launch = None
+    if launch not in ("owned", "app_launch_expired", "app_already_open"):
+        launch = "app_launch_unconfirmed"
+    print("CC-APP-LAUNCH " + launch, flush=True)
+    if cause is None and launch != "owned":
+        cause = launch
+    if cause is None:
+        step_event("verify", "pass")
+    else:
+        step_event("verify", "fail", cause=cause)
     try:
         print("CC-APP finish", flush=True)
         result = private_pipe_reply(time.monotonic() + 15)
@@ -792,15 +859,10 @@ def automatic_verify(api, obs, tun, index, vpn, *, dns_log=None):
         status = "unconfirmed"
     with contextlib.suppress(OSError):
         print("CC-APP-RESULT " + status, flush=True)
-    if status == "unconfirmed" and cause is None:
-        cause = "app_launch_unconfirmed"
-    if cause is not None:
-        step_event("verify", "fail", cause=cause)
-        return False
-    step_event("verify", "pass")
-    with contextlib.suppress(OSError):
+    if cause is None and status != "unconfirmed":
         print("十秒验收通过，正在停止本轮隔离并核对恢复。", flush=True)
-    return True
+        return True
+    return False
 
 
 def plan_digest(plan):
@@ -942,7 +1004,14 @@ class VPNSession:
 
     def check_restored(self):
         runtime.require_vpn(self.identity)
-        if plan_digest(cfg.vpn_plan(self.identity.name)) != plan_digest(self.plan) or ordinary_ipv4() != self.egress:
+        restored = cfg.vpn_plan(self.identity.name)
+        def outer_endpoints(plan):
+            return sorted((p.pid, p.path, p.protocol, p.local_address, p.remote_address, p.remote_port)
+                          for p in plan.outer_peers)
+        if ((restored.interface, restored.physical, restored.ipv4_routes, restored.tun_addresses)
+                != (self.plan.interface, self.plan.physical, self.plan.ipv4_routes, self.plan.tun_addresses)
+                or outer_endpoints(restored) != outer_endpoints(self.plan)
+                or ordinary_ipv4() != self.egress):
             raise RuntimeError("原 VPN 的路由、传输或公网 IPv4 出口与启动前不同")
 
 
@@ -1091,7 +1160,7 @@ def start(nodes, vpn=None, *, session_control=None, auto_acceptance=False):
                                 observation.close()
                             step_event("stop", "started")
                             with contextlib.suppress(OSError):
-                                print("正在等待 Claude 进程退出，再撤销本次隔离。", flush=True)
+                                print("正在核对进程状态并恢复本轮网络。", flush=True)
                             stop_peer = serve(server, child, api, obs, tun, index, vpn, session_control,
                                               restore_when_idle=True)
                     else:
@@ -1272,6 +1341,29 @@ def existing_node(path):
     return original, cfg.safe_candidate(raw)
 
 
+def local_connection_preview():
+    """Read local candidates for the dashboard. Only retain counts and topology labels."""
+    system = platform.system()
+    if system == "Darwin":
+        summary = runtime.mac_connection_overview()
+    elif system == "Windows":
+        summary = runtime.win_connection_overview()
+    else:
+        return None
+    try:
+        items, notes = runtime.discover_nodes()
+        try:
+            _, saved = existing_node(ROOT / "nodes.json")
+        except (OSError, ValueError):
+            saved = None
+            notes = [*notes, "已有节点文件无法完整读取"]
+        choices = available_nodes(([("已保存的连接", saved)] if saved else []) + items)
+        partial = any("未能读取" in n or "读取不完整" in n or "无法" in n or "未知" in n for n in notes)
+        return {**summary, "proxy_candidates": len(choices), "proxy_scan": "partial" if partial else "ok"}
+    except (OSError, ValueError, RuntimeError, subprocess.SubprocessError):
+        return {**summary, "proxy_candidates": None, "proxy_scan": "unknown"}
+
+
 def setup_nodes(ready=False, inspect=False, offer_vpn=False, *, graphical=False):
     path = ROOT / "nodes.json"
     original, saved = existing_node(path)
@@ -1302,6 +1394,27 @@ def setup_nodes(ready=False, inspect=False, offer_vpn=False, *, graphical=False)
             offered = []
         for i, (label, node) in enumerate(choices, 1):
             print(f"{i}. {label}（{node['type']}）")
+        if inspect and platform.system() == "Darwin":
+            print(runtime.mac_connection_overview()["message"])
+        if platform.system() == "Windows" and (inspect or not choices):
+            print(runtime.win_connection_overview()["message"])
+        if not choices and platform.system() == "Windows":
+            if ready and offer_vpn:
+                try:
+                    vpn = runtime.win_vpn_discover()
+                except RuntimeError:
+                    vpn = None
+                if vpn is not None:
+                    print("已发现活动 Windows 全隧道 VPN。将核对绑定出口并隔离 Claude（无需填写节点）。")
+                    if graphical or not input("按回车复用当前 VPN 启动隔离，输入 Q 退出：").strip():
+                        return vpn
+                    return 1
+            message = ("Windows 隔离未启动：未发现可验证的代理节点。只用 VPN 也可以预览和优化本机 Claude 设置；"
+                       ".ovpn 文件无需导入。若另有可用代理，可在「Claude 设置」点「自动读取或导入节点」。")
+            if ready and not inspect:
+                print("FAIL — " + message, flush=True)
+                return 1
+            print(message)
         if inspect:
             print(f"本轮可供验证的候选：{len(choices)}。只读检查结束。")
             return 0
@@ -1365,7 +1478,8 @@ def setup_nodes(ready=False, inspect=False, offer_vpn=False, *, graphical=False)
             for mode in (cfg.NORMAL, cfg.TEST):
                 syntax_check(exe, cfg.build(candidate, mode, platform.system(), 9090, secrets.token_hex(32)), None)
         except (ValueError, RuntimeError, OSError, subprocess.SubprocessError):
-            print("连接或配置测试失败。请检查客户端是否开启、节点是否有效；原配置已保留。")
+            failure = "连接或配置测试失败。请检查客户端是否开启、节点是否有效；原配置已保留。"
+            print(("FAIL — " if automatic else "") + failure)
             if automatic:
                 return 1
             continue
@@ -1383,7 +1497,7 @@ def setup_nodes(ready=False, inspect=False, offer_vpn=False, *, graphical=False)
         return 0
 
 
-def vpn_preflight(identity, node):
+def vpn_preflight(identity, node, *, save=False):
     plan = cfg.vpn_plan(identity.name)
     exe = runtime.find_sing_box()
     ip = env.probe_node(node, exe)
@@ -1399,28 +1513,40 @@ def vpn_preflight(identity, node):
         syntax_check(exe, config, None)
     runtime.require_vpn(identity)
     cfg.check_vpn_transport(plan)
+    if save:
+        result = {"kind": "macos_existing_vpn_preflight", "version": VERSION, "at_utc": DesktopReceipt.now(),
+                  "interface": identity.name, "ipv4_https_and_ordinary_egress_match": True,
+                  "original_vpn_scoped_routes_verified": True, "outer_transport_verified": True,
+                  "syntax_checked": [cfg.NORMAL, cfg.TEST],
+                  "scope": "普通用户预检完成时的记录。桌面断线验收与停止恢复另外记录。"}
+        path = env.write_report(result, ROOT / "logs")
+        if json.loads(path.read_bytes()) != result:
+            raise RuntimeError("预检记录读回不一致")
+        print("本地预检记录", path)
     print(f"预检通过（{VERSION}）：原隧道 {identity.name} 的绑定选路、代理 HTTPS、普通 IPv4 出口、外层传输及两种配置均已核对。")
     return {"identity": asdict(identity), "plan": plan_digest(plan), "node": node, "egress": ip}
 
 
 def vpn_check(save=False):
+    if platform.system() == "Windows":
+        observation = local_connection_preview()
+        print(observation["message"])
+        count = observation["proxy_candidates"]
+        print("可进一步验证的代理候选：" + (str(count) if count is not None else "未知"))
+        if save:
+            result = {"kind": "windows_local_connection", "version": VERSION,
+                      "at_utc": DesktopReceipt.now(), "observation": observation}
+            path = env.write_report(result, ROOT / "logs")
+            if json.loads(path.read_bytes()) != result:
+                raise RuntimeError("本机连接记录读回不一致")
+            print("本地连接记录", path)
+        return int(observation["state"] == "query_error")
     if platform.system() != "Darwin" or os.geteuid() == 0:
         raise RuntimeError("请以 macOS 普通桌面用户运行 VPN 预检")
     identity = runtime.current_vpn()
     with runtime.vpn_bridge(identity) as node:
-        vpn_preflight(identity, node)
+        vpn_preflight(identity, node, save=save)
     print("预检结束，临时代理已关闭。项目 TUN 未启动。")
-    if save:
-        import datetime
-        result = {"kind": "macos_existing_vpn_preflight", "version": VERSION, "at_utc": datetime.datetime.now(datetime.timezone.utc).isoformat(),
-                  "interface": identity.name, "ipv4_https_and_ordinary_egress_match": True,
-                  "original_vpn_scoped_routes_verified": True, "outer_transport_verified": True,
-                  "syntax_checked": [cfg.NORMAL, cfg.TEST],
-                  "scope": "普通用户预检。未启动项目 TUN，未测试真实 VPN 断开、进程崩溃或 10 秒拒绝窗口。"}
-        path = env.write_report(result, ROOT / "logs")
-        if json.loads(path.read_bytes()) != result:
-            raise RuntimeError("预检记录读回不一致")
-        print("本地预检记录", path)
     return 0
 
 
@@ -1656,6 +1782,12 @@ class DesktopReceipt:
     def __enter__(self):
         self.started = self.now()
         self.automatic = False
+        self.path = None
+        self.write_lock = threading.RLock()
+        self.finalized = False
+        self.window_closed = False
+        self.waiting_for_exit = False
+        self.app_launch = None
         self.test_app_status = None
         self.ready_at = None
         self.worker = None
@@ -1667,7 +1799,6 @@ class DesktopReceipt:
 
     @staticmethod
     def now():
-        import datetime
         return datetime.datetime.now(datetime.timezone.utc).isoformat(timespec="milliseconds")
 
     @staticmethod
@@ -1680,10 +1811,14 @@ class DesktopReceipt:
             return False
         fields = set(event) - {"step", "status"}
         status = event.get("status")
+        if status == "window_closed":
+            return event["step"] == "verify" and not fields
+        if status in ("waiting_for_exit", "checking"):
+            return event["step"] == "stop" and not fields
         if status in ("started", "pass"):
             return not fields
         if status == "fail":
-            reasons = (("verify_unconfirmed", "dns53_unconfirmed", "native_dns_unconfirmed", "claude_sample_missing", "app_launch_unconfirmed",
+            reasons = (("verify_unconfirmed", "dns53_unconfirmed", "native_dns_unconfirmed", "claude_sample_missing", "app_launch_unconfirmed", "app_launch_expired", "app_already_open",
                         *cls.capture_causes) if event["step"] == "verify"
                        else ("restore_unconfirmed", "stop_precondition"))
             return fields == {"cause"} and event["cause"] in reasons
@@ -1779,12 +1914,22 @@ class DesktopReceipt:
         if status == "started":
             attempts.append({"started_utc": self.now(), "status": "incomplete"})
             del attempts[:-8]
+            if event["step"] == "verify":
+                self.window_closed = False
+            else:
+                self.waiting_for_exit = False
         elif attempts and attempts[-1]["status"] == "incomplete":
             current = attempts[-1]
-            if status == "sampled":
+            if status == "window_closed":
+                self.window_closed = True
+            elif status in ("waiting_for_exit", "checking"):
+                self.waiting_for_exit = status == "waiting_for_exit"
+            elif status == "sampled":
                 current["sample"] = {key: value for key, value in event.items() if key not in ("step", "status")}
             else:
                 if event["step"] == "verify" and status == "pass":
+                    if self.automatic and (not self.window_closed or self.app_launch != "owned"):
+                        return
                     sample = current.get("sample", {})
                     if sample.get("cause") or not sample.get("streams") or not sample.get("claude_rejects"):
                         return  # A missing or malformed sample cannot produce a verified receipt.
@@ -1797,8 +1942,24 @@ class DesktopReceipt:
                 current.update(ended_utc=self.now(), status=status)
                 if status == "fail":
                     current["cause"] = event["cause"]
+                if event["step"] == "stop":
+                    self.waiting_for_exit = False
+        else:
+            return
+        if self.automatic and (self.window_closed or event["step"] == "stop" or status in ("pass", "fail")) and status != "sampled":
+            self.save(final=False)
 
     def observe(self, line):
+        with self.write_lock:
+            if not self.finalized:
+                self._observe_line(line)
+
+    def _observe_line(self, line):
+        if self.automatic and line.startswith("CC-APP-LAUNCH "):
+            outcome = line[len("CC-APP-LAUNCH "):].strip()
+            if outcome in ("owned", "app_already_open", "app_launch_expired", "app_launch_unconfirmed"):
+                self.app_launch = outcome
+            return
         if self.automatic and self.test_app_status is None and line.startswith("CC-APP-RESULT "):
             status = line[len("CC-APP-RESULT "):].strip()
             if status in ("closed_owned", "owned_wait", "unconfirmed"):
@@ -1827,6 +1988,13 @@ class DesktopReceipt:
         del self.events[:-32]
 
     def __exit__(self, _exc_type, exc, _traceback):
+        with self.write_lock:
+            self.finalized = True
+            if self.automatic and isinstance(exc, ClaudeAlreadyOpen):
+                self.app_launch = "app_already_open"
+            self.save(final=True, exc=exc)
+
+    def save(self, *, final, exc=None):
         worker_code = self.worker.returncode if self.worker is not None else None
         launcher_code = self.launcher_code
         if launcher_code is None and isinstance(exc, subprocess.CalledProcessError):
@@ -1836,7 +2004,7 @@ class DesktopReceipt:
             phase = "worker_not_started"
         events = self.events.copy()
         failure = None
-        if exc is not None or worker_code != 0 or launcher_code != 0:
+        if final and (exc is not None or worker_code != 0 or launcher_code != 0):
             failure = "unknown"
             for item in events:
                 if item["stage"] == "cleanup":
@@ -1850,26 +2018,33 @@ class DesktopReceipt:
             checks[step] = {"status": status, "attempts": attempts}
             if status == "fail":
                 failure = attempts[-1]["cause"]
-        data = {"kind": "macos_desktop_execution", "version": VERSION, "started_utc": self.started, "ended_utc": self.now(),
+        data = {"kind": "macos_desktop_execution" if final else "macos_desktop_progress", "version": VERSION,
+                "started_utc": self.started, "ended_utc": self.now() if final else None,
                 "workflow": "one_click" if self.automatic else "manual",
-                "phase": phase, "ready_at_utc": self.ready_at, "worker_exit_code": worker_code,
+                "phase": phase if final else "running", "ready_at_utc": self.ready_at, "worker_exit_code": worker_code,
                 "launcher_exit_code": launcher_code, "failure_cause": failure, "diagnostics": events,
                 "checks": checks, "scope": "断线验收与停止恢复分别记录，最多保留各自最近八次尝试。"}
         if self.automatic:
             data["test_application"] = self.test_app_status or "unobserved"
-        if self.comparison is not None:
+            data.update(app_launch=self.app_launch, window_closed=self.window_closed, waiting_for_exit=self.waiting_for_exit)
+        if final and self.comparison is not None:
             data["bridge_comparison"] = self.comparison.summary()
         try:
-            path = env.write_report(data, ROOT / "logs")
-            if json.loads(path.read_bytes()) != data:
+            if self.path is None:
+                self.path = env.write_report(data, ROOT / "logs")
+            else:
+                import optimizer
+                optimizer.replace_file(self.path, (json.dumps(data, ensure_ascii=False, indent=2) + "\n").encode("utf-8"))
+            if json.loads(self.path.read_bytes()) != data:
                 raise ValueError("启动记录读回失败")
         except (OSError, ValueError):
             with contextlib.suppress(OSError):
                 print("本地启动记录未能保存或重新读取。", file=sys.stderr)
         else:
             with contextlib.suppress(OSError):
-                print("本地启动记录", path, flush=True)
-                print("CC-RECEIPT " + path.name, flush=True)
+                if final:
+                    print("本地启动记录", self.path, flush=True)
+                print("CC-RECEIPT " + self.path.name, flush=True)
 
 
 def desktop_start(guided=False, *, graphical=False, session_control=None, auto_acceptance=False):
@@ -1887,6 +2062,7 @@ def desktop_start(guided=False, *, graphical=False, session_control=None, auto_a
         desktop = TestDesktop() if auto_acceptance else None
         if desktop is not None:
             desktop.preflight()
+            wait_for_claude_exit(lambda s: print(s, flush=True))
         selection = setup_nodes(ready=True, offer_vpn=True, graphical=graphical)
         if selection == 1:
             receipt.launcher_code = 1
@@ -1894,7 +2070,7 @@ def desktop_start(guided=False, *, graphical=False, session_control=None, auto_a
         if isinstance(selection, runtime.VPNIdentity):
             diagnostics = runtime.BridgeDiagnostics()
             node = stack.enter_context(runtime.vpn_bridge(selection, lost=lost, diagnostics=diagnostics))
-            payload = vpn_preflight(selection, node)
+            payload = vpn_preflight(selection, node, save=auto_acceptance)
             receipt.comparison = BridgeComparison(selection, payload, diagnostics)
         if graphical:
             wait_for_claude_exit(lambda s: print(s, flush=True))
@@ -1931,19 +2107,20 @@ def desktop_start(guided=False, *, graphical=False, session_control=None, auto_a
                     if line.startswith("CC-APP "):
                         if desktop is None:
                             continue
-                        launch = re.fullmatch(r"CC-APP launch ([0-9]{16,20})\s*", line)
+                        launch = re.fullmatch(r"CC-APP launch ([0-9]{1,20})\s*", line)
                         if launch and receipt.ready_at is not None:
                             try:
                                 desktop.launch(int(launch[1]))
                             except (OSError, RuntimeError, subprocess.SubprocessError):
                                 print("测试用 Claude 未能启动，请查看本轮报告。", flush=True)
-                        elif line.rstrip() == "CC-APP finish":
+                        elif line.rstrip() in ("CC-APP inspect", "CC-APP finish"):
+                            inspect = line.rstrip() == "CC-APP inspect"
                             try:
-                                status = desktop.finish()
+                                result = desktop.ownership() if inspect else desktop.finish()
                             except (OSError, ValueError, RuntimeError, subprocess.SubprocessError):
-                                status = "unconfirmed"
+                                result = "app_launch_unconfirmed" if inspect else "unconfirmed"
                             try:
-                                child.stdin.write(json.dumps({"app": status}) + "\n")
+                                child.stdin.write(json.dumps({"launch" if inspect else "app": result}) + "\n")
                                 child.stdin.flush()
                             except (OSError, ValueError):
                                 pass
@@ -1957,7 +2134,7 @@ def desktop_start(guided=False, *, graphical=False, session_control=None, auto_a
                     receipt.observe(line)
                     if receipt.ready_at:
                         ready.set()
-                    if not line.startswith(("CC-DIAG ", "CC-STEP ", "CC-APP-RESULT ")):
+                    if not line.startswith(("CC-DIAG ", "CC-STEP ", "CC-APP-RESULT ", "CC-APP-LAUNCH ")):
                         with contextlib.suppress(OSError):
                             print(line, end="", flush=True)
             thread = threading.Thread(target=relay, daemon=True)
@@ -2004,8 +2181,10 @@ def main():
         os.setpgid(0, 0)
         os.execv("/usr/bin/sudo", ["sudo", "-n", "--", sys.executable, "-I", "-B", __file__,
                                   "start", *sys.argv[2:]])
-    if sys.platform == "win32" and len(sys.argv) == 4 and sys.argv[1] == "--windows-worker":
-        return windows_worker(int(sys.argv[2]), sys.argv[3])
+    if sys.platform == "win32" and len(sys.argv) in (4, 5) and sys.argv[1] == "--windows-worker":
+        if len(sys.argv) == 5 and sys.argv[4] != "--vpn-session":
+            raise ValueError("无效工作进程参数")
+        return windows_worker(int(sys.argv[2]), sys.argv[3], vpn_session=(len(sys.argv) == 5))
     parser = argparse.ArgumentParser(description="Claude Care OSS 1.0")
     sub = parser.add_subparsers(dest="command", required=True)
     dashboard = sub.add_parser("dashboard", help="打开本机图形控制台")
@@ -2016,7 +2195,7 @@ def main():
     setup = sub.add_parser("setup", help="自动读取本机代理或导入节点")
     mode = setup.add_mutually_exclusive_group()
     mode.add_argument("--ready", action="store_true", help="先复测已保存的连接")
-    mode.add_argument("--inspect", action="store_true", help="只读发现；仅检查本机代理端口")
+    mode.add_argument("--inspect", action="store_true", help="只读发现本机代理及 macOS、Windows 当前网络路径")
     sub.add_parser("optimize").add_argument("--dry-run", action="store_true", help="仅预览配置差异")
     sub.add_parser("vpn-check", help="临时验证现有 VPN，不启动项目 TUN").add_argument("--save", action="store_true")
     start_parser = sub.add_parser("start")
@@ -2050,10 +2229,21 @@ def main():
             raise RuntimeError("请用自己的桌面账户运行配置优化和回滚")
         return optimizer.optimize(dry_run=args.dry_run) if args.command == "optimize" else optimizer.rollback()
     if platform.system() == "Windows":
-        if args.command == "start" and (args.vpn_session or args.auto_acceptance):
-            raise ValueError("VPN 实验会话仅支持 macOS")
-        nodes = cfg.read_nodes(ROOT / "nodes.json") if args.command == "start" else None
-        return windows_run(args.command, nodes)
+        if args.command == "start" and args.auto_acceptance:
+            raise ValueError("一键验收仅支持 macOS")
+        if args.command == "start":
+            if args.vpn_session:
+                vpn = runtime.win_vpn_discover()
+                runtime.win_vpn_verify_egress(vpn)
+                return windows_run("start", vpn=vpn)
+            selection = setup_nodes(ready=True, offer_vpn=True)
+            if selection == 1:
+                return 1
+            if isinstance(selection, runtime.WindowsVPN):
+                runtime.win_vpn_verify_egress(selection)
+                return windows_run("start", vpn=selection)
+            return windows_run("start", cfg.read_nodes(ROOT / "nodes.json"))
+        return windows_run(args.command)
     if platform.system() != "Darwin" or os.geteuid() != 0:
         raise RuntimeError("运行控制需要 macOS 管理员权限")
     os.umask(0o077)
@@ -2111,7 +2301,7 @@ $a.InterfaceGuid.ToString()
     return uuid.UUID(result.strip("{}"))
 
 
-def win_wire_packet(frame, owners=None):
+def win_wire_packet(frame, owners=None, *, control_tuple=None):
     """Classify an outbound Ethernet frame. Unknown encapsulations fail closed."""
     def u16(offset):
         return struct.unpack_from("!H", frame, offset)[0]
@@ -2146,11 +2336,16 @@ def win_wire_packet(frame, owners=None):
         port = u16(pos + 2)
         if protocol == 17 and port == 53:
             return "dns"
+        if protocol == 17 and port == 443 and control_tuple is not None:
+            return "https"  # No stable UDP process ownership evidence.
         if protocol == 6 and port == 443:
             key = (str(source), u16(pos), str(destination), port)
             return (owners or {}).get(key, "https")
-        if protocol == 6 and port == 853 and str(destination) == cfg.DOH_IP:
-            return "control"
+        if protocol == 6 and port == 853:
+            if control_tuple is None and str(destination) == cfg.DOH_IP:
+                return "control"
+            if control_tuple == (str(source), u16(pos), str(destination), port) and frame[pos+13] & 0x12 == 2:
+                return "control"  # This challenge's outgoing SYN, never an unrelated 853 packet.
         return "other"
     except (IndexError, struct.error) as exc:
         raise ValueError("物理包头截断") from exc
@@ -2246,13 +2441,21 @@ def win_stable_owners(before, after):
     return {key: identity[-1] for key, identity in before.items() if after.get(key) == identity}
 
 
-def win_read_capture(variables, indexes, owners):
+def win_read_capture(variables, indexes, owners, *, control_tuple=None, window=None):
     path = Path(variables["CARE_ETL"])
     if path.stat().st_size >= 63 * 1024 * 1024:
         raise ValueError("抓包日志达到容量限制")
+    interval = ""
+    if window is not None:
+        start, end = window
+        if not start < end or end - start != 100_000_000:
+            raise RuntimeError("无效的 10 秒 ETW 采样区间")
+        variables = {**variables, "CARE_FROM": str(start), "CARE_UNTIL": str(end)}
+        interval = ("Where-Object { $t=$_.TimeCreated.ToUniversalTime().Ticks; "
+                    "$t -ge [long]$env:CARE_FROM -and $t -lt [long]$env:CARE_UNTIL } |")
     records = win_query("""
 Get-WinEvent -FilterHashtable @{Path=$env:CARE_ETL;ProviderName='Microsoft-Windows-NDIS-PacketCapture';Id=1001} -Oldest |
- ForEach-Object {
+""" + interval + """ ForEach-Object {
   $p=$_.Properties
   '{0} {1} {2} {3}' -f $p[0].Value,$p[1].Value,$_.Keywords,[Convert]::ToBase64String($p[3].Value)
  }
@@ -2267,14 +2470,14 @@ Get-WinEvent -FilterHashtable @{Path=$env:CARE_ETL;ProviderName='Microsoft-Windo
             continue
         if flags & 0x300000000 != 0x100000000 or flags & 0xc0000001 != 0xc0000001:
             raise ValueError("物理帧方向、以太网类型或完整性未知")
-        classified = win_wire_packet(base64.b64decode(data, validate=True), owners)
+        classified = win_wire_packet(base64.b64decode(data, validate=True), owners, control_tuple=control_tuple)
         count += 1
         if classified == "dns":
             raise RuntimeError("物理口出现出站 UDP 53")
         if classified == "claude":
             raise RuntimeError("检测到 Claude 进程树的物理出站 TCP 443")
         if classified == "https":
-            raise RuntimeError("物理口出现无法排除 Claude 归属的 TCP 443；关闭后台 HTTPS 后重试")
+            raise RuntimeError("物理口出现无法排除 Claude 归属的 443 流量；关闭后台 HTTPS 后重试")
         control += classified == "control"
     if not control:
         raise RuntimeError("未捕获本轮 TCP 853 物理对照")
@@ -2290,7 +2493,167 @@ def win_physical():
     return rows
 
 
-def win_verify(api, obs, tun, ident, work, inform):
+@dataclass(frozen=True)
+class WinProbePath:
+    index: int
+    source: str
+    target: str
+
+    def bind(self, sock):
+        option = getattr(socket, "IP_UNICAST_IF", 31)
+        interface = struct.pack("!I", self.index)
+        sock.setsockopt(socket.IPPROTO_IP, option, interface)
+        sock.bind((self.source, 0))
+        if sock.getsockopt(socket.IPPROTO_IP, option, 4) != interface or sock.getsockname()[0] != self.source:
+            raise RuntimeError("Windows 对照套接字的接口或源地址未能核实")
+
+
+def win_vpn_probe_paths(tun, ident, vpn, hardware):
+    # A distinct positive control is needed for every monitored physical path.
+    # Refuse multi-uplink machines until per-interface challenges are available.
+    if len(hardware) != 1 or (int(hardware[0]["ifIndex"]),) != vpn.physical_indices:
+        raise RuntimeError("本次验收需要唯一活动物理接口以核对抓包正向对照")
+    physical = int(hardware[0]["ifIndex"])
+    data = json.loads(win_query("""
+$a=Get-NetAdapter -Name $env:CARE_TUN
+$p=Get-NetAdapter -InterfaceIndex ([int]$env:CARE_PHYS)
+if ($a.Status -ne 'Up' -or $p.Status -ne 'Up') {throw 'interface inactive'}
+$g=@(Get-NetRoute -PolicyStore ActiveStore -InterfaceIndex $p.ifIndex -DestinationPrefix '0.0.0.0/0' |
+     Select-Object -ExpandProperty NextHop -Unique)
+$d=@((Get-DnsClientServerAddress -AddressFamily IPv4 -InterfaceIndex $a.ifIndex).ServerAddresses)
+if ($g.Count -ne 1 -or $d.Count -ne 1) {throw 'ambiguous gateway or DNS'}
+function PathTo([string]$hostIP, [int]$index) {
+ $rows=@(Find-NetRoute -RemoteIPAddress $hostIP)
+ $src=@($rows | Where-Object {$_.CimClass.CimClassName -eq 'MSFT_NetIPAddress'})
+ $r=@($rows | Where-Object {$_.CimClass.CimClassName -eq 'MSFT_NetRoute'})
+ if ($src.Count -ne 1 -or $r.Count -ne 1 -or $r[0].InterfaceIndex -ne $index -or
+     $src[0].InterfaceIndex -ne $index) {throw 'unexpected route'}
+ @{src=[string]$src[0].IPAddress; prefix=[int]$src[0].PrefixLength; dest=$hostIP; hop=[string]$r[0].NextHop}
+}
+$phys=PathTo $g[0] $p.ifIndex
+$dns=PathTo $d[0] $a.ifIndex
+@{phys=$phys;dns=$dns;index=[int]$a.ifIndex;tunGuid=[string]$a.InterfaceGuid;
+  physGuid=[string]$p.InterfaceGuid}|ConvertTo-Json -Depth 4 -Compress
+""", variables={"CARE_TUN": tun, "CARE_PHYS": str(physical)}))
+    index = data["index"]
+    if (type(index) is not int or not 0 < index < 2**32 or index in (physical, vpn.index) or
+            uuid.UUID(data["tunGuid"]) != ident or uuid.UUID(data["physGuid"]) != uuid.UUID(hardware[0]["InterfaceGuid"])):
+        raise RuntimeError("项目 TUN 或物理网卡身份变化")
+    phys, dns = data["phys"], data["dns"]
+    source = ipaddress.IPv4Interface((phys["src"], phys["prefix"]))
+    gateway = ipaddress.IPv4Address(phys["dest"])
+    private = tuple(ipaddress.IPv4Network(cidr) for cidr in ("10.0.0.0/8", "172.16.0.0/12", "192.168.0.0/16"))
+    if (phys["hop"] != "0.0.0.0" or not any(source.network.subnet_of(net) for net in private) or
+            gateway not in source.network or gateway in (source.ip, source.network.network_address, source.network.broadcast_address)):
+        raise RuntimeError("物理对照缺少已确认的同链路私网网关")
+    overlay = ipaddress.IPv4Interface(vpn.tun_addresses[0])
+    resolver = ipaddress.IPv4Address(dns["dest"])
+    if (dns["src"] != str(overlay.ip) or resolver in (overlay.ip, overlay.network.network_address,
+                                                     overlay.network.broadcast_address) or
+            (resolver not in overlay.network and str(resolver) not in vpn.resolvers)):
+        raise RuntimeError("未确认项目 TUN 的系统 DNS 路径")
+    return WinProbePath(physical, str(source.ip), str(gateway)), WinProbePath(index, str(overlay.ip), str(resolver))
+
+
+def win_gateway_control(path):
+    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as probe:
+        path.bind(probe)
+        probe.settimeout(0.5)
+        key = (path.source, probe.getsockname()[1], path.target, 853)
+        probe.connect_ex((path.target, 853))
+    return key  # ETW must see the issued SYN; no listener or application data required.
+
+
+def win_native_dns(name, timeout):
+    script = """import socket, sys
+try:
+    answer = socket.getaddrinfo(sys.argv[1], None, socket.AF_INET, socket.SOCK_STREAM)
+except socket.gaierror as exc:
+    sys.exit(2 if exc.errno in (11001, 11004) else 1)
+sys.exit(0 if answer else 1)
+"""
+    if timeout <= 0:
+        return "timeout"
+    try:
+        result = subprocess.run([sys.executable, "-I", "-S", "-c", script, name + "."], timeout=timeout,
+                                stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    except subprocess.TimeoutExpired:
+        return "timeout"
+    return {0: "answer", 2: "no_record"}.get(result.returncode, "source_error")
+
+
+def win_verify_vpn(api, obs, tun, ident, work, inform, vpn):
+    api.require_mode(cfg.NORMAL)
+    trace = None
+    def latch():
+        api.switch(cfg.TEST)
+        api.drain_claude()
+        api.require_mode(cfg.TEST)
+
+    try:
+        hardware = win_physical()
+        if win_tun_id(tun) != ident:
+            raise RuntimeError("项目 TUN 身份变化")
+        physical, dns = win_vpn_probe_paths(tun, ident, vpn, hardware)
+        runtime.win_vpn_revalidate(vpn, overlay_index=dns.index)
+    except Exception:
+        latch()
+        raise
+    native_name = "care-native-" + secrets.token_hex(12) + ".example.com"
+    wire_name = "care-wire-" + secrets.token_hex(12) + ".example.com"
+    try:
+        owners = win_tcp_owners()
+        with win_capture(work) as trace:
+            try:
+                api.switch(cfg.TEST)
+                deadline = time.monotonic() + 10
+                # UTC DateTime ticks, matching Get-WinEvent.TimeCreated.
+                wall_start = time.time_ns() // 100 + 621355968000000000
+                window = (wall_start, wall_start + 100_000_000)
+                before = obs.count
+                obs.begin_dns(native_name, wire_name)
+                api.drain_claude(deadline=deadline)
+                inform("10 秒验收已开始，请在 Claude 中重新加载在线页面。")
+                control = win_gateway_control(physical)
+                native = win_native_dns(native_name, min(3.5, deadline - time.monotonic()))
+                wire = env._port53_exchange(wire_name, ipaddress.IPv4Address(dns.target), 53,
+                                            lambda: time.monotonic() < deadline, bind_socket=dns.bind)
+                remaining = deadline - time.monotonic()
+                if remaining < 0:
+                    raise RuntimeError("对照超过本次 10 秒窗口")
+                time.sleep(remaining)
+                wall_ticks = time.time_ns() // 100 + 621355968000000000
+                if time.monotonic() > deadline + 0.75 or abs(wall_ticks - window[1]) > 7_500_000:
+                    raise RuntimeError("验收窗口计时异常")
+                rejects = obs.count - before
+                sample = {"dns_seen": obs.dns_seen.is_set(), "dns_path": {"native_result": native,
+                          "udp53_result": wire, "udp53_hijack": obs.wire_dns_seen.is_set()}}
+                api.require_mode(cfg.TEST)
+                if rejects < 1 or api.claude_connections():
+                    raise RuntimeError("缺少本次真实 Claude TCP 443 拒绝或旧连接仍存在")
+            finally:
+                obs.end_dns()
+                try:
+                    if win_tun_id(tun) != ident or win_physical() != hardware:
+                        raise RuntimeError("项目 TUN 或物理接口变化")
+                    runtime.win_vpn_revalidate(vpn, overlay_index=dns.index)
+                    api.switch(cfg.NORMAL)
+                    runtime.win_vpn_revalidate(vpn, overlay_index=dns.index)
+                except Exception as exc:
+                    latch()
+                    raise RuntimeError("原 VPN 或正常模式恢复未确认，已保持拒绝并清理 Claude 连接") from exc
+        count = win_read_capture(trace, {physical.index}, win_stable_owners(owners, win_tcp_owners()),
+                                 control_tuple=control, window=window)
+        require_dns_proof(sample)
+        return f"PASS — 10 秒内物理帧 {count}，Claude 拒绝 {rejects}，系统 DNS 与 UDP 53 已接管，已恢复 normal"
+    finally:
+        if trace:
+            Path(trace["CARE_ETL"]).unlink(missing_ok=True)
+
+
+def win_verify(api, obs, tun, ident, work, inform, vpn=None):
+    if vpn is not None:
+        return win_verify_vpn(api, obs, tun, ident, work, inform, vpn)
     api.require_mode(cfg.NORMAL)
     hardware = win_physical()
     if win_tun_id(tun) != ident:
@@ -2333,8 +2696,8 @@ def win_verify(api, obs, tun, ident, work, inform):
     return f"PASS — 10 秒内物理出站帧 {count}，Claude 拒绝 {rejected}，已恢复 normal"
 
 
-def win_line(stream):
-    raw = stream.readline(4096)
+def win_line(stream, limit=4096):
+    raw = stream.readline(limit)
     if not raw.endswith(b"\n"):
         raise RuntimeError("本地控制连接中断")
     return raw.decode("utf-8").strip()
@@ -2362,7 +2725,7 @@ def win_handshake(peer, stream, secret):
     return command
 
 
-def win_request(state, command, *, retry=0, on_ready=None):
+def win_request(state, command, *, retry=0, on_ready=None, vpn_payload=None):
     port, secret = state["port"], state["secret"]
     deadline = time.monotonic() + retry
     while True:
@@ -2381,13 +2744,18 @@ def win_request(state, command, *, retry=0, on_ready=None):
         win_write(peer, f"{command} {client_nonce} {win_mac(secret, payload)}")
         if not hmac.compare_digest(win_line(stream), win_mac(secret, "server:" + payload)):
             raise RuntimeError("服务身份校验失败")
+        if command == "start" and vpn_payload is not None:
+            win_write(peer, json.dumps(vpn_payload))
         while True:
             line = win_line(stream)
-            print(line, flush=True)
-            if command == "start" and line.startswith("READY"):
+            if command == "start" and line == "READY — Windows TUN 在线，normal":
                 on_ready()
                 win_write(peer, "ACK")
+                print(line, flush=True)
                 return
+            if command == "start" and not line.startswith("FAIL"):
+                raise RuntimeError("Windows 隔离进程未确认 TUN 已就绪")
+            print(line, flush=True)
             if line.startswith("PASS"):
                 return
             if line.startswith("FAIL"):
@@ -2430,7 +2798,22 @@ def win_singleton():
         kernel.CloseHandle(ctypes.c_void_p(handle))
 
 
-def windows_worker(port, secret):
+def read_win_vpn_payload(raw_line):
+    data = json.loads(raw_line)
+    expected_keys = {
+        "name", "guid", "index", "address", "physical_indices", "outer_addresses",
+        "tun_addresses", "resolvers", "baseline_routes", "baseline_dns", "baseline_interfaces",
+    }
+    if not isinstance(data, dict) or set(data) != expected_keys:
+        raise ValueError("Windows VPN 会话参数无效")
+    vpn = runtime.win_vpn_discover()
+    expected = json.loads(json.dumps(asdict(vpn)))
+    if data != expected:
+        raise RuntimeError("UAC 授权前后 Windows 活动 VPN 状态发生变化，请重新启动")
+    return vpn
+
+
+def windows_worker(port, secret, *, vpn_session=False):
     if os.name != "nt" or not ctypes.windll.shell32.IsUserAnAdmin() or not re.fullmatch("[0-9a-f]{64}", secret):
         raise RuntimeError("需要本次 UAC 授权")
     with win_singleton(), socket.socket() as server, tempfile.TemporaryDirectory(dir=os.environ["ProgramFiles"],
@@ -2448,10 +2831,9 @@ def windows_worker(port, secret):
         with peer:
             if cmd != "start":
                 raise RuntimeError("启动请求无效")
+            vpn = None
+            overlay_index = None
             try:
-                nodes = cfg.read_nodes(ROOT / "nodes.json")
-                if cfg.select_node(nodes)["server"].lower().rstrip(".").endswith(".invalid"):
-                    raise ValueError("请填写真实节点")
                 baseline = win_snapshot()
                 tun = "ClaudeCare"
                 if win_query("Get-NetAdapter -IncludeHidden | Where-Object Name -eq 'ClaudeCare' | Select -Expand Name"):
@@ -2459,7 +2841,16 @@ def windows_worker(port, secret):
                 with socket.socket() as spare:
                     spare.bind(("127.0.0.1", 0))
                     api = Controller(spare.getsockname()[1], secrets.token_hex(32))
-                config = cfg.build(nodes, cfg.NORMAL, "Windows", api.port, api.secret, tun)
+                if vpn_session:
+                    with peer.makefile("rb") as handoff:
+                        vpn = read_win_vpn_payload(win_line(handoff, limit=262144))
+                    runtime.win_vpn_verify_egress(vpn)
+                    config = cfg.build_windows_vpn(cfg.NORMAL, api.port, api.secret, tun, vpn)
+                else:
+                    nodes = cfg.read_nodes(ROOT / "nodes.json")
+                    if cfg.select_node(nodes)["server"].lower().rstrip(".").endswith(".invalid"):
+                        raise ValueError("请填写真实节点")
+                    config = cfg.build(nodes, cfg.NORMAL, "Windows", api.port, api.secret, tun)
                 exe = env.binary()
                 syntax_check(exe, config, work)
                 path = work / "sing-box-runtime.json"
@@ -2480,6 +2871,10 @@ def windows_worker(port, secret):
                             raise RuntimeError("sing-box 未就绪，请检查节点和 Wintun 驱动")
                     api.require_mode(cfg.NORMAL)
                     ident = win_tun_id(tun)
+                    if vpn is not None:
+                        overlay_index = int(win_query("(Get-NetAdapter -Name $env:CARE_TUN).ifIndex",
+                                                      variables={"CARE_TUN": tun}))
+                        runtime.win_vpn_verify_egress(vpn, overlay_index=overlay_index)
                     path.unlink()
                     win_write(peer, "READY — Windows TUN 在线，normal")
                     with peer.makefile("rb") as ack:
@@ -2498,8 +2893,12 @@ def windows_worker(port, secret):
                         if cmd == "stop":
                             win_stop_child(child)
                             for _ in range(10):
-                                if not win_query("Get-NetAdapter -IncludeHidden | Where-Object Name -eq 'ClaudeCare' | "
-                                                 "Select -Expand Name") and win_snapshot() == baseline:
+                                adapter_gone = not win_query(
+                                    "Get-NetAdapter -IncludeHidden | Where-Object Name -eq 'ClaudeCare' | "
+                                    "Select -Expand Name")
+                                if adapter_gone and win_snapshot() == baseline:
+                                    if vpn is not None:
+                                        runtime.win_vpn_verify_egress(vpn)
                                     win_write(request, "PASS — 本实例已停止，TUN 已移除，默认路由及 DNS 快照一致")
                                     return 0
                                 time.sleep(.3)
@@ -2510,7 +2909,7 @@ def windows_worker(port, secret):
                                 raise RuntimeError("已有实例")
                             with tempfile.TemporaryDirectory(dir=work) as sample:
                                 reply = win_verify(api, obs, tun, ident, Path(sample),
-                                                   lambda msg: win_write(request, msg))
+                                                   lambda msg: win_write(request, msg), vpn=vpn)
                         except Exception as exc:
                             reply = "FAIL — " + str(exc)
                         try:
@@ -2522,7 +2921,24 @@ def windows_worker(port, secret):
                 win_stop_child(child)
 
 
-def windows_run(command, nodes=None):
+def _win_desktop_exe():
+    candidates = []
+    local = os.environ.get("LOCALAPPDATA")
+    if local:
+        candidates.extend([
+            Path(local) / "Programs" / "Claude" / "Claude.exe",
+            Path(local) / "AnthropicClaude" / "Claude.exe",
+        ])
+    prog = os.environ.get("ProgramFiles")
+    if prog:
+        candidates.append(Path(prog) / "Claude" / "Claude.exe")
+    for item in candidates:
+        if item.is_file() and not item.is_symlink():
+            return item
+    return None
+
+
+def windows_run(command, nodes=None, vpn=None):
     import msvcrt
     if os.name != "nt":
         raise RuntimeError("Windows 专用入口")
@@ -2544,13 +2960,14 @@ def windows_run(command, nodes=None):
         if command != "start" or ctypes.windll.shell32.IsUserAnAdmin():
             raise RuntimeError("请用普通用户双击启动入口，按 UAC 提示授权网络进程")
         if win_query("Get-Process | Where-Object ProcessName -eq Claude | Select -Expand Id"):
-            raise RuntimeError("请先完全退出 Claude")
-        if cfg.select_node(nodes)["server"].lower().rstrip(".").endswith(".invalid"):
+            raise RuntimeError("请先保存 Claude 中的工作，在系统托盘退出 Claude，然后重新点「启动桌面隔离」。")
+        if vpn is None and cfg.select_node(nodes)["server"].lower().rstrip(".").endswith(".invalid"):
             raise ValueError("请先在 nodes.json 中填写真实节点")
         env.binary()
         appid = win_query("Get-StartApps | Where-Object Name -eq 'Claude' | Select -First 1 -Expand AppID")
-        if not appid:
-            raise RuntimeError("未发现开始菜单中的 Claude 桌面应用")
+        exe_path = None if appid else _win_desktop_exe()
+        if not appid and exe_path is None:
+            raise RuntimeError("未发现开始菜单或默认安装路径中的 Claude 桌面应用")
         if statefile.exists():
             previous = json.loads(statefile.read_text(encoding="utf-8"))
             try:
@@ -2562,8 +2979,10 @@ def windows_run(command, nodes=None):
             spare.bind(("127.0.0.1", 0))
             port = spare.getsockname()[1]
         state = {"port": port, "secret": secrets.token_hex(32)}
-        args = subprocess.list2cmdline(["-I", "-B", str(CORE / "runner.py"), "--windows-worker",
-                                       str(port), state["secret"]])
+        worker_cmd = ["-I", "-B", str(CORE / "runner.py"), "--windows-worker", str(port), state["secret"]]
+        if vpn is not None:
+            worker_cmd.append("--vpn-session")
+        args = subprocess.list2cmdline(worker_cmd)
         elevate = ctypes.windll.shell32.ShellExecuteW
         elevate.restype = ctypes.c_void_p
         result = elevate(None, "runas", sys.executable, args, str(ROOT), 1)
@@ -2574,10 +2993,19 @@ def windows_run(command, nodes=None):
             tmp.write_text(json.dumps(state), encoding="utf-8")
             tmp.replace(statefile)
 
-        win_request(state, "start", retry=25, on_ready=persist)
+        vpn_payload = asdict(vpn) if vpn is not None else None
+        win_request(state, "start", retry=25, on_ready=persist, vpn_payload=vpn_payload)
+        # The privileged worker authenticated and the controller persisted the session
+        # and sent its ACK. Public probe output earlier in this process is not a receipt.
+        receipt = os.environ.get("CLAUDE_CARE_WINDOWS_START_RECEIPT")
+        if receipt and re.fullmatch(r"[0-9a-f]{64}", receipt):
+            print("CC-WINDOWS-READY " + receipt, flush=True)
         try:
-            explorer = Path(os.environ["SystemRoot"]) / "explorer.exe"
-            subprocess.Popen([str(explorer), "shell:AppsFolder\\" + appid])
+            if appid:
+                explorer = Path(os.environ["SystemRoot"]) / "explorer.exe"
+                subprocess.Popen([str(explorer), "shell:AppsFolder\\" + appid])
+            else:
+                subprocess.Popen([str(exe_path)], cwd=str(exe_path.parent))
             if not win_query("foreach ($i in 1..20) {if (Get-Process Claude -ErrorAction SilentlyContinue) "
                              "{'running';break};Start-Sleep -Milliseconds 350}"):
                 raise RuntimeError("未确认 Claude 已启动")
@@ -2631,8 +3059,13 @@ def page_task(action, *, session_control=None):
         raise RuntimeError("此工作台未持有本轮启动授权，无法管理其他隔离会话")
     if platform.system() == "Windows":
         if action == "start":
-            if setup_nodes(ready=True, graphical=True):
+            selection = setup_nodes(ready=True, offer_vpn=True, graphical=True)
+            if selection == 1:
                 return 1
+            if isinstance(selection, runtime.WindowsVPN):
+                runtime.win_vpn_verify_egress(selection)
+                page_start_check()
+                return windows_run("start", vpn=selection)
             page_start_check()
             return windows_run("start", cfg.read_nodes(ROOT / "nodes.json"))
         return windows_run(action)
@@ -2652,6 +3085,7 @@ class DashboardState:
         self.token = secrets.token_urlsafe(32)
         self.last_visit = time.monotonic()
         self.cache_key, self.archive = None, (None, None, [])
+        self.vpn_preflight = None
         self.start_job = None
         self.start_receipt = None
 
@@ -2663,18 +3097,47 @@ class DashboardState:
         folder.mkdir(mode=0o700, exist_ok=True)
         return folder
 
+    @staticmethod
+    def preflight_time(data):
+        if data.get("kind") != "macos_existing_vpn_preflight" or data.get("version") != VERSION:
+            return None
+        proofs = ("ipv4_https_and_ordinary_egress_match", "original_vpn_scoped_routes_verified",
+                  "outer_transport_verified")
+        if any(data.get(field) is not True for field in proofs):
+            return None
+        if data.get("syntax_checked") not in ([cfg.NORMAL, cfg.TEST], [cfg.TEST, cfg.NORMAL]):
+            return None
+        stamp = data.get("at_utc")
+        if not isinstance(stamp, str) or not re.fullmatch(r"\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d{1,6})?(?:Z|\+00:00)", stamp):
+            return None
+        try:
+            measured = datetime.datetime.fromisoformat(stamp.replace("Z", "+00:00"))
+        except ValueError:
+            return None
+        return measured if measured <= datetime.datetime.now(datetime.timezone.utc) else None
+
     def reports(self):
-        paths = sorted(self.logs().glob("health-*.json"), reverse=True)[:100]
+        paths = sorted(self.logs().glob("health-*.json"), reverse=True)
         key = tuple((p.name, p.lstat().st_mtime_ns) for p in paths)
         if self.cache_key == key:
             return self.archive
         health, receipt, items = None, None, []
-        for p in paths:
+        latest_preflight = None
+        for position, p in enumerate(paths):
+            # write_report names each file when saving it, after its measurement.
+            # Even beyond the displayed history, look for the newest measured preflight.
+            if position >= 100 and latest_preflight and p.name[7:23] < latest_preflight.strftime("%Y%m%dT%H%M%SZ"):
+                break
             try:
                 data = self.report(p.name)
             except (ValueError, OSError):
                 continue
             if not isinstance(data, dict):
+                continue
+            measured = self.preflight_time(data)
+            if measured is not None and (latest_preflight is None or measured > latest_preflight):
+                latest_preflight = measured
+            if position >= 100:
                 continue
             kind = data.get("kind")
             if not kind and {"profile", "runtime", "dns"} <= data.keys():
@@ -2685,10 +3148,12 @@ class DashboardState:
                 receipt = data
             if kind:
                 default = "已采样" if kind == "health" else "已记录"
-                verdict = data.get("checks", {}).get("verify", {}).get("status", default)
+                verdict = ("仅有阶段记录" if kind == "macos_desktop_progress" else
+                           data.get("checks", {}).get("verify", {}).get("status", default))
                 items.append({"name": p.name, "kind": kind, "time": data.get("ended_utc") or
                               data.get("sampled_at_utc") or data.get("at_utc") or "",
                               "status": verdict})
+        self.vpn_preflight = {"status": "pass", "at_utc": latest_preflight.isoformat()} if latest_preflight else None
         self.cache_key, self.archive = key, (health, receipt, items)
         return self.archive
 
@@ -2703,7 +3168,9 @@ class DashboardState:
 
     def preview(self, source="preview"):
         import optimizer
-        edits = optimizer.scan()
+        retained = []
+        edits = optimizer.scan(retained_proxies=retained)
+        connection = local_connection_preview()
         scanned = [p.name for p in optimizer.targets().values() if p.is_file()]
         transaction = next(((p.name, data) for p, data in optimizer.history() if data["state"] != "restored"), None)
         files = [{"name": e.path.name, "fields": [".".join(f) for f in e.changes],
@@ -2713,29 +3180,43 @@ class DashboardState:
         with self.lock:
             self.edits, self.transaction = edits, transaction
             self.plan = {"id": secrets.token_urlsafe(24), "files": files, "scanned": scanned,
+                         "connection": connection, "retained_proxies": retained,
                          "source": source, "completed_at_utc": DesktopReceipt.now(),
                          "rollback": bool(restored), "restore_files": restored}
+
+    def _start_receipt_report(self):
+        if not self.start_receipt:
+            return None
+        try:
+            candidate = self.report(self.start_receipt)
+        except (OSError, ValueError):
+            return None
+        return candidate if isinstance(candidate, dict) and candidate.get("version") == VERSION else None
 
     def state(self):
         with self.lock:
             health, receipt, history = self.reports()
+            progress = None
             scope = "history"
             if self.start_job is not None:
                 receipt = None
-                scope = "unavailable" if self.start_job["status"] == "error" else "pending"
-                if self.start_receipt:
-                    try:
-                        candidate = self.report(self.start_receipt)
-                    except (OSError, ValueError):
-                        candidate = None
-                    if isinstance(candidate, dict) and candidate.get("kind") == "macos_desktop_execution" and candidate.get("version") == VERSION:
+                ended = self.start_job["status"] == "error" or (
+                    self.start_job.get("action") == "acceptance" and self.start_job["status"] == "done")
+                scope = "unavailable" if ended else "pending"
+                candidate = self._start_receipt_report()
+                if candidate is not None:
+                    if candidate.get("kind") == "macos_desktop_execution":
                         receipt, scope = candidate, "current"
+                    elif candidate.get("kind") == "macos_desktop_progress" and self.start_job.get("action") == "acceptance":
+                        progress = candidate
             try:
                 installed = bool(runtime.find_sing_box())
             except (OSError, RuntimeError, ValueError):
                 installed = False
             return {"version": VERSION, "platform": platform.system(), "mode": "本机控制台",
-                    "health": health, "assessment": receipt, "assessment_scope": scope, "history": history, "plan": self.plan,
+                    "health": health, "assessment": receipt, "assessment_scope": scope, "acceptance_progress": progress,
+                    "history": history, "plan": self.plan,
+                    "vpn_preflight": self.vpn_preflight if platform.system() == "Darwin" else None,
                     "job": {**self.job, "text": list(self.job["text"])},
                     "session": {"owns": self.active, "active": self.active},
                     "deps": {"python": platform.python_version(), "sing_box": installed,
@@ -2762,6 +3243,22 @@ class DashboardState:
             opening = op in ("start", "acceptance")
             if op == "acceptance" and platform.system() != "Darwin":
                 raise ValueError("一键验收目前适用于 macOS")
+            if op == "stop" and self.job["status"] == "running" and self.job.get("action") == "acceptance" and (
+                    platform.system() == "Darwin" and self.active and self.session_control is not None):
+                progress = self._start_receipt_report()
+                if (isinstance(progress, dict) and progress.get("kind") == "macos_desktop_progress"
+                        and progress.get("waiting_for_exit") is True):
+                    if data.get("confirmed") is not True:
+                        raise ValueError("此操作需要在页面确认")
+                    def stop_active_acceptance():
+                        try:
+                            self.run_child("stop", self.job)
+                        except Exception as exc:
+                            with self.lock:
+                                self.job["text"].append(str(exc)[:400])
+                                del self.job["text"][:-45]
+                    threading.Thread(target=stop_active_acceptance, daemon=True).start()
+                    return
             if self.job["status"] == "running":
                 raise ValueError("请先完成正在执行的操作")
             if op in {"apply","rollback","start","acceptance","verify","stop"} and data.get("confirmed") is not True:
@@ -2858,12 +3355,17 @@ class DashboardState:
     def run_page_process(self, op, job, channel, worker_end):
         cmd = [sys.executable, "-I", "-B", "-u", str(Path(__file__).resolve()), "--page-task", op]
         options = {}
+        child_env = {**os.environ, "PYTHONIOENCODING": "utf-8"}
+        windows_receipt = None
+        if platform.system() == "Windows" and op == "start":
+            windows_receipt = secrets.token_hex(32)
+            child_env["CLAUDE_CARE_WINDOWS_START_RECEIPT"] = windows_receipt
         if worker_end is not None:
             cmd.extend(("--session-control-fd", str(worker_end.fileno())))
             options["pass_fds"] = (worker_end.fileno(),)
         child = subprocess.Popen(cmd, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
                                  text=True, encoding="utf-8", errors="replace", cwd=ROOT,
-                                 env={**os.environ, "PYTHONIOENCODING": "utf-8"},
+                                 env=child_env,
                                  creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0), **options)
         if worker_end is not None:
             worker_end.close()
@@ -2876,17 +3378,23 @@ class DashboardState:
                 if not line:
                     continue
                 with self.lock:
+                    if line.startswith("CC-WINDOWS-READY "):
+                        if windows_receipt and line == "CC-WINDOWS-READY " + windows_receipt:
+                            ready = self.active = True
+                        continue
                     if line.startswith("CC-RECEIPT "):
                         name = line[11:]
                         if (op in ("start", "acceptance") and self.start_job is job
                                 and re.fullmatch(r"health-[0-9]{8}T[0-9]{6}Z-[\w-]{1,32}\.json", name)):
-                            self.start_receipt = name
+                            if self.start_receipt in (None, name):
+                                self.start_receipt = name
                     elif line.startswith("CARE-PROMPT "):
                         job["prompt"] = {"id": secrets.token_urlsafe(16), "message": json.loads(line[12:])}
                     elif not line.startswith(("CC-DIAG ", "CC-STEP ")):
                         job["text"].append(line[:500])
                         del job["text"][:-45]
-                    if op in ("start", "acceptance") and (line.startswith("READY —") or re.match(r"utun\d+ 隔离已就绪", line)):
+                    if channel is not None and op in ("start", "acceptance") and (
+                            line.startswith("READY —") or re.match(r"utun\d+ 隔离已就绪", line)):
                         ready = True
                         self.active = True
                         self.child = None
@@ -2900,12 +3408,12 @@ class DashboardState:
                     self.active = False
                     self.session_child = None
                     self.session_control = None
-                elif op == "start" and platform.system() == "Windows" and code == 0:
-                    self.active = True
             if code:
                 safe = next((s for s in reversed(job["text"]) if s.startswith("FAIL")), None)
                 raise RuntimeError(safe or "操作未完成或已取消，请查看页面提示")
-            if ready:
+            if windows_receipt and not ready:
+                raise RuntimeError("本轮未收到 Windows 隔离启动确认。请查看工作台记录。")
+            if ready and channel is not None:
                 job["text"].append("本次网络进程已退出，恢复结果见历史记录。")
         finally:
             with self.lock:
@@ -3354,6 +3862,9 @@ button:disabled {cursor:not-allowed;opacity:.6}
 #chart-empty {color:var(--muted);margin:18px}
 #monitor-chart text {font:12px system-ui; fill:var(--muted)}
 .actions {display:flex;gap:8px;flex-wrap:wrap;margin:10px 0}
+#workflow-config {font-weight:700}
+#workflow-results:empty {display:none}
+#desktop-panel .button {min-height:40px}
 #panel-feedback {min-height:0;font-size:13px}
 .coverage-table,.table-wrap table {width:100%}
 #history-details button {white-space:nowrap}
@@ -3365,18 +3876,12 @@ button:disabled {cursor:not-allowed;opacity:.6}
 <aside class="primary" aria-label="工作台主导航">
   <div class="brand">Claude Care OSS</div>
   <div class="primary-links">
-    <p class="nav-group">运行监控</p>
+    <p class="nav-group">检测与优化</p>
     <a href="#overview" data-page="overview">运行总览</a>
-    <a href="#environment" data-page="environment">环境检测</a>
-    <a href="#ip" data-page="ip">IP 专项诊断</a>
-    <a href="#claude-test" data-page="claude-test">Claude 检测</a>
-    <a href="#claude" data-page="claude">Claude 设置</a>
-    <p class="nav-group">修复与管理</p>
-    <a href="#optimize" data-page="optimize">修复与优化</a>
-    <a href="#monitor" data-page="monitor">实时监控</a>
+    <a href="#ip" data-page="ip">网络与检测</a>
+    <a href="#claude" data-page="claude">配置与隔离</a>
+    <p class="nav-group">报告与系统</p>
     <a href="#history" data-page="history">历史报告</a>
-    <p class="nav-group">系统配置</p>
-    <a href="#rules" data-page="rules">规则管理</a>
     <a href="#settings" data-page="settings">系统设置</a>
   </div>
 </aside>
@@ -3389,16 +3894,52 @@ button:disabled {cursor:not-allowed;opacity:.6}
   <div><h1 id="page-title">环境检测</h1><p id="page-description">按检测面与能力分类查看结果及证据。</p></div>
   <div class="report-meta"><div class="stamp" id="stamp"></div><label for="ip-surface">IP 来源</label><select id="ip-surface"><option>本机体检</option></select><label for="ip-route">归属对象</label><select id="ip-route"><option>当前观测出口</option></select><label for="export-scope">导出范围</label><select id="export-scope"><option value="share">分享摘要（脱敏）</option><option value="private">本机私密完整报告</option><option value="visual">本机私密可视化页面</option></select><button class="button" id="export-report">下载脱敏摘要</button></div>
 </div>
-<section class="card" id="full-detection" aria-label="一键全量检测">
-  <div class="detection-toolbar">
-    <button class="button" id="detect-all" data-action="check">一键检测</button>
-    <p id="detection-status" role="status" aria-live="polite">正在读取本机工作台。</p>
-    <a href="#optimize">查看优化方案</a>
-    <a href="#protection">桌面隔离与验收</a>
+<section id="desktop-panel" data-workspace="overview claude">
+  <div class="section-head"><h2>一键检测与桌面防泄漏优化</h2></div>
+  <div class="card panel">
+    <p id="workflow-config" role="status">正在自动检查本机配置…</p>
+    <p id="workflow-connection" hidden></p>
+    <p id="session-scope"></p>
+    <div id="session-plan" hidden><h3>本轮将修改的配置</h3><p id="session-plan-scope">点击检测并优化将授权备份原文件、移除所列字段并读回校验。</p><div id="session-plan-files"></div></div>
+    <div class="actions" id="acceptance-actions" hidden><button class="button" id="session-acceptance" data-action="acceptance" aria-describedby="session-scope" disabled>一键检测并优化</button></div>
+    <p id="session-hint" role="status" aria-live="polite"></p>
+    <dl class="kv" id="workflow-results" aria-label="本轮实测结果"></dl>
+    <div id="session-progress"></div>
+<details id="quick-repair"><summary>配置详情与备份</summary>
+  <div><p id="quick-repair-description"></p><dl class="kv" id="repair-preview"></dl>
+    <details id="plan-detail"><summary>配置差异与 SHA-256</summary><div id="plan-files"></div></details>
+    <div class="consent-actions" id="repair-actions">
+      <button class="theme" data-action="preview" id="repair-now">重新读取配置</button>
+      <button class="button" data-action="apply" id="repair-grant" aria-describedby="quick-repair-description">授权并执行本次方案</button>
+      <button class="theme" data-action="rollback" id="repair-rollback">恢复所列备份</button>
+    </div>
+    <p id="repair-feedback" role="status" aria-live="polite" aria-atomic="true" hidden></p>
   </div>
+</details>
+    <details id="manual-controls"><summary>手动隔离与连接设置</summary>
+      <p id="manual-scope">手动模式会持续隔离，直到你停止；可自行选择验收时间。停止前请保存并退出 Claude。</p>
+      <div class="actions"><button class="theme" id="session-start" data-action="start" aria-describedby="manual-scope">启动桌面隔离</button><button class="theme" id="session-verify" data-action="verify" aria-describedby="manual-scope">10 秒断线验收</button><button class="theme" id="session-stop" data-action="stop" aria-describedby="manual-scope">停止与恢复</button></div>
+      <div class="actions"><button class="theme" id="node-setup" data-action="setup">自动读取或导入节点</button><button class="theme" data-action="vpn_check" id="vpn-check">预检当前 VPN</button></div>
+    </details>
+    <details id="bridge-detail" hidden><summary>同一 VPN 代理的三次启动对照</summary><dl class="kv" id="bridge-arms"></dl><div class="table-wrap"><table><thead><tr><th>对照</th><th>采样端</th><th>阶段</th><th>观测结果</th><th>耗时</th></tr></thead><tbody id="bridge-stages"></tbody></table></div></details>
+    <details id="receipt-detail"><summary id="receipt-caption">桌面运行报告</summary><dl class="kv" id="session-detail"></dl><dl class="kv" id="receipt-facts"></dl>
+      <div class="table-wrap"><table><thead><tr><th>采样位置</th><th>窗口样本 / 总抓取</th><th>丢包</th><th>未知归属</th><th>泄露 / 明文 DNS</th></tr></thead><tbody id="stream-rows"></tbody></table></div>
+      <div class="table-wrap" id="capture-teardown" hidden><table><caption>采集进程收尾</caption><thead><tr><th>采样位置</th><th>退出情况</th><th>输出读完</th><th>统计状态</th><th>窗口前 / 后</th></tr></thead><tbody id="teardown-rows"></tbody></table></div>
+    </details>
+  </div>
+</section>
+<section class="card" id="full-detection" data-workspace="overview ip" aria-label="一键全量检测">
+  <div class="detection-toolbar">
+    <button class="button" id="detect-all" data-action="check">仅检测出口（不启隔离）</button>
+    <p id="detection-status" role="status" aria-live="polite">仅做只读联网体检（不改配置、不启隔离），或点上方主按钮一键检测并优化。</p>
+    <a href="#ip">查看网络明细</a>
+    <a href="#claude">配置与手动隔离</a>
+  </div>
+  <div id="job-feedback">
   <p class="notice" id="panel-feedback" role="alert" hidden></p>
   <form id="panel-prompt" hidden><label for="panel-answer" id="prompt-message"></label><input id="panel-answer" type="text" autocomplete="off" spellcheck="false" aria-describedby="prompt-hint"><button type="submit" class="button" id="prompt-send">提交选择</button><small id="prompt-hint">请按操作提示选择。管理员密码只在操作系统的认证窗口输入。</small></form>
   <details id="detection-details" hidden><summary>查看本轮操作进度</summary><ol class="detection-progress" id="panel-stages"></ol></details>
+  </div>
 </section>
 <div id="overview" class="grid metrics" data-workspace="overview" aria-label="出口概览"></div>
 <section class="overview-details" data-workspace="overview" aria-label="本轮实测明细">
@@ -3429,21 +3970,10 @@ button:disabled {cursor:not-allowed;opacity:.6}
   </div>
   <details class="ip-evidence"><summary id="ip-evidence-caption">登记、BGP 历史与逐源证据</summary><div class="grid split"><article><h3>登记与 BGP</h3><dl class="kv" id="ip-routing-evidence"></dl></article><article><h3>逐源资料</h3><dl class="kv" id="ip-source-evidence"></dl></article><article><h3>当前 IP 类型逐源证据</h3><dl class="kv" id="ip-type-source-evidence"></dl></article></div></details>
 </section>
-<section id="quick-repair" data-workspace="overview optimize claude">
-  <div class="card panel"><h3>修复与优化</h3><p id="quick-repair-description"></p><dl class="kv" id="repair-preview"></dl>
-    <details id="plan-detail"><summary>配置差异与 SHA-256</summary><div id="plan-files"></div></details>
-    <div class="consent-actions" id="repair-actions">
-      <button class="button" data-action="preview" id="repair-now">预览优化方案</button>
-      <button class="button" data-action="apply" id="repair-grant" aria-describedby="quick-repair-description">授权并执行本次方案</button>
-      <button class="theme" data-action="rollback" id="repair-rollback">恢复所列备份</button>
-    </div>
-    <p id="repair-feedback" role="status" aria-live="polite" aria-atomic="true" hidden></p>
-  </div>
-</section>
-<section id="resolution-paths" data-workspace="overview ip optimize">
+<section id="resolution-paths" data-workspace="claude">
   <div class="section-head"><h2>处理路径</h2></div><div class="card panel" id="resolution-items"></div>
 </section>
-<section id="diagnostics" data-workspace="overview ip">
+<section id="diagnostics" data-workspace="ip">
   <div class="section-head"><h2>网络检测</h2><p>按本次采样来源核对出口与 DNS</p></div>
   <div class="grid panels">
     <article class="card panel"><h3>出口属性</h3><dl class="kv" id="attributes"></dl></article>
@@ -3454,59 +3984,18 @@ button:disabled {cursor:not-allowed;opacity:.6}
     <article class="card panel"><h3>IP 类型与风险记录</h3><dl class="kv" id="network-lists"></dl></article>
   </div>
 </section>
-<section id="desktop-panel" data-workspace="claude claude-test optimize monitor">
-  <div class="section-head"><h2>桌面隔离与断线验收</h2></div>
-  <div class="card panel">
-    <dl class="kv" id="session-detail"></dl>
-    <p id="session-scope"></p>
-    <div id="session-plan" hidden><h3>本轮将修改的配置</h3><p id="session-plan-scope">点击验收或启动将授权备份原文件、移除所列字段并读回校验。</p><div id="session-plan-files"></div></div>
-    <div class="actions" id="acceptance-actions" hidden><button class="button" id="session-acceptance" data-action="acceptance" aria-describedby="session-scope" disabled>一键验收并恢复</button></div>
-    <p id="session-hint" role="status" aria-live="polite"></p>
-    <details id="manual-controls"><summary>手动隔离与连接设置</summary>
-      <p id="manual-scope">手动模式会持续隔离，直到你停止；可自行选择验收时间。停止前请保存并退出 Claude。</p>
-      <div class="actions"><button class="theme" id="session-start" data-action="start" aria-describedby="manual-scope">启动桌面隔离</button><button class="theme" id="session-verify" data-action="verify" aria-describedby="manual-scope">10 秒断线验收</button><button class="theme" id="session-stop" data-action="stop" aria-describedby="manual-scope">停止与恢复</button></div>
-      <div class="actions"><button class="theme" id="node-setup" data-action="setup">自动读取或导入节点</button><button class="theme" data-action="vpn_check" id="vpn-check">预检当前 VPN</button></div>
-    </details>
-    <details id="bridge-detail" hidden><summary>同一 VPN 代理的三次启动对照</summary><dl class="kv" id="bridge-arms"></dl><div class="table-wrap"><table><thead><tr><th>对照</th><th>采样端</th><th>阶段</th><th>观测结果</th><th>耗时</th></tr></thead><tbody id="bridge-stages"></tbody></table></div></details>
-    <details id="receipt-detail"><summary id="receipt-caption">桌面运行报告</summary><dl class="kv" id="receipt-facts"></dl>
-      <div class="table-wrap"><table><thead><tr><th>采样位置</th><th>窗口样本 / 总抓取</th><th>丢包</th><th>未知归属</th><th>泄露 / 明文 DNS</th></tr></thead><tbody id="stream-rows"></tbody></table></div>
-      <div class="table-wrap" id="capture-teardown" hidden><table><caption>采集进程收尾</caption><thead><tr><th>采样位置</th><th>退出情况</th><th>输出读完</th><th>统计状态</th><th>窗口前 / 后</th></tr></thead><tbody id="teardown-rows"></tbody></table></div>
-    </details>
-  </div>
-</section>
-<section id="monitor-network-summary" data-workspace="monitor"><div class="section-head"><h2>网络检测</h2></div><div class="grid split"><article class="card panel"><h3>当前出口与 DNS</h3><dl class="kv" id="monitor-route-summary"></dl></article><article class="card panel"><h3>Claude 端点与服务</h3><dl class="kv" id="monitor-endpoint-summary"></dl></article></div></section>
-<section id="monitor" data-workspace="overview ip monitor">
-  <div class="section-head"><h2>实时监控</h2></div>
+<section id="monitor" data-workspace="ip">
+  <div class="section-head"><h2>验收窗口趋势</h2></div>
   <div class="card panel" id="monitor-live"><div class="monitor-controls"><p id="monitor-status" aria-live="polite"></p>
   <label>图表指标 <select id="monitor-series"><option value="claude_rejects">Claude 请求拒绝次数</option><option value="packets">物理网卡采样包数</option><option value="drops">物理网卡丢包数</option></select></label></div>
   <svg id="monitor-chart" role="img" aria-label="最近桌面收据各验收窗口的观测值"></svg><p id="chart-empty" hidden>尚无本指标的实际采样。</p>
   <div class="monitor-cursor"><label for="monitor-sample">采样窗口</label><input type="range" id="monitor-sample" min="0" max="0" value="0"><output id="monitor-sample-time"></output><button type="button" id="monitor-latest">回到最新</button></div><dl class="kv" id="monitor-results"></dl>
   </div>
 </section>
-<section id="claude-diagnostics" data-workspace="claude-test">
-  <span id="claude-run-status" role="status"></span>
-  <div class="claude-grid" id="claude-routes" aria-label="主要出口"></div>
-  <div class="claude-grid">
-    <article class="card panel"><h3>Claude 出口风险证据</h3><dl class="kv" id="claude-score"></dl><p>出口风险采用本机体检的观测样本。</p></article>
-    <article class="card panel"><h3>Claude 出口属性</h3><dl class="kv" id="claude-owner"></dl></article>
-    <article class="card panel"><h3>Claude 出口安全</h3><dl class="kv" id="claude-risk"></dl></article>
-  </div>
-  <div class="claude-grid">
-    <article class="card panel"><div class="claude-card-head"><h3>Claude 可用性</h3><button class="theme" id="claude-run" type="button" data-action="check">重新检测</button></div><dl class="kv" id="claude-http"></dl><details><summary>查看端点明细</summary><dl class="kv" id="claude-http-detail"></dl></details></article>
-    <article class="card panel"><h3>DNS 检测</h3><dl class="kv" id="claude-dns"></dl><details><summary>查看本机 DNS</summary><dl class="kv" id="claude-dns-detail"></dl></details></article>
-    <article class="card panel"><h3>WebRTC UDP</h3><dl class="kv" id="claude-rtc"></dl></article>
-  </div>
-  <details class="card claude-wide"><summary>查看 IPv6、Anthropic 和各客户端出口</summary><div class="claude-grid" id="claude-extra-routes"></div></details>
-  <details class="card claude-wide"><summary>查看出口归属来源和定位明细</summary><dl class="kv" id="claude-owner-detail"></dl></details>
-  <article class="card panel claude-wide"><h3>本机 Claude 客户端</h3><dl class="kv" id="claude-client"></dl><dl class="kv" id="claude-flow-interfaces" hidden></dl></article>
-  <article class="card panel claude-wide"><h3>浏览器环境</h3><dl class="kv" id="claude-device"></dl></article>
-  <article class="card panel claude-wide"><h3>Claude 出口历史</h3><dl class="kv" id="claude-history"></dl></article>
-  <article class="card panel claude-wide"><h3>按结果复测</h3><dl class="kv" id="claude-next"></dl></article>
-</section>
-<section id="coverage" data-workspace="environment rules">
+<section id="coverage" data-workspace="ip">
   <div class="section-head"><h2>检测覆盖</h2><p id="coverage-caption"></p></div>
   <div class="card table-wrap">
-    <div class="category-controls" data-workspace="environment">
+    <div class="category-controls">
       <input class="category-search" id="category-search" type="search" placeholder="搜索检测分类" aria-label="搜索检测分类">
       <div id="categories" aria-label="检测分类"></div>
     </div>
@@ -3517,11 +4006,11 @@ button:disabled {cursor:not-allowed;opacity:.6}
     <table class="coverage-table"><thead><tr><th scope="col">项目</th><th scope="col">覆盖</th><th scope="col">采集时判定</th><th scope="col">证据与复测</th></tr></thead><tbody id="coverage-rows"></tbody></table>
   </div>
 </section>
-<section id="optimize" data-workspace="optimize">
+<section id="optimize" data-workspace="claude">
  <div class="section-head"><h2>优化建议与设置</h2></div>
  <article class="card panel"><h3>本机适用性与执行范围</h3><div class="table-wrap"><table><thead><tr><th>项目</th><th>观测 / 配置范围</th><th>当前进度</th></tr></thead><tbody id="optimization-assessment-rows"></tbody></table></div></article>
 </section>
-<section id="checks" data-workspace="environment claude">
+<section id="checks" data-workspace="ip">
  <div class="section-head"><h2>本机检查</h2></div>
  <div class="grid panels"><article class="card panel"><h3>语言与时区</h3><dl class="kv" id="local-check"></dl></article><article class="card panel"><h3>Claude 接口观察</h3><dl class="kv" id="process-observation"></dl></article><article class="card panel"><h3>运行环境</h3><dl class="kv" id="runtime-check"></dl></article></div>
 </section>
@@ -3579,24 +4068,20 @@ const localDate=value=>{
   return Number.isNaN(d.valueOf()) ? String(value) : d.toLocaleString("zh-CN",{hour12:false});
 };
 const numeric=value=>typeof value==="number" && Number.isFinite(value);
-const actionNames={check:"一键检测",preview:"配置预览",apply:"配置优化",rollback:"配置回滚",setup:"节点设置",vpn_check:"VPN 预检",acceptance:"一键验收并恢复",start:"启动隔离",verify:"10 秒断线验收",stop:"停止与恢复"};
+const actionNames={check:"仅检测出口",preview:"配置预览",apply:"配置优化",rollback:"配置回滚",setup:"节点设置",vpn_check:"VPN 预检",acceptance:"一键检测并优化",start:"启动隔离",verify:"10 秒断线验收",stop:"停止与恢复"};
 const results={pass:"PASS",fail:"FAIL",incomplete:"未完成",unobserved:"未观测到",not_run:"未运行",idle:"就绪",running:"执行中",done:"已结束",error:"失败",ready:"就绪"};
 const status=value=>results[value]||display(value);
 const notes={native_dns_unconfirmed:"原生 DNS 路径证据不足",dns53_unconfirmed:"独立 UDP 53 劫持证据不足",verify_unconfirmed:"断线验收证据不足",restore_unconfirmed:"恢复状态证据不足",source_error:"采样程序出错",answer:"收到新应答",no_record:"收到新应答，未返回地址",cached_answer:"命中缓存",cached_no_record:"命中否定缓存",no_callback:"未收到回调",reply:"收到匹配应答",timeout:"超时",route_mismatch:"接口不符",invalid_reply:"应答不匹配",pending:"等待结果",vpn_outer:"VPN 外层物理口",vpn_inner:"原 VPN 隧道",other_physical:"其余物理口",physical:"物理网卡"};
 const fact=value=>notes[value]||display(value);
 const pages={
-  overview:["运行总览","查看本次运行的出口、端点响应与 DNS 结果。"],
-  environment:["环境检测","按检测面与能力分类查看结果及证据。"],
-  ip:["IP 专项诊断","查看公网地址、网络归属、区域和风险判定的来源。"],
-  "claude-test":["Claude IP 与网络检测","查看 Claude 的连接、DNS 证据与断线验收结果。"],
-  claude:["Claude 设置","查看本地配置，选择连接并管理桌面隔离。"],
-  optimize:["修复与优化","按本机发现预览、授权、执行与复测设置变更。"],
-  monitor:["实时监控","查看当前任务与已采样的 Claude 请求、DNS 和物理接口记录。"],
+  overview:["运行总览","自动检查本机配置，一键完成公网/DNS 体检、桌面隔离验收与恢复。"],
+  ip:["网络与检测","集中查看公网 IP、claude.ai 目标、DNS 路径、本机环境、检测覆盖与窗口趋势。"],
+  claude:["配置与隔离","管理 Claude 配置备份/回滚、手动桌面隔离，以及代理节点与 VPN 连接。"],
   history:["历史报告","查看或导出本机保存的历次检测与桌面验收。"],
-  rules:["规则管理","查看本版本的检测目录、覆盖和证据来源。"],
   settings:["系统设置","查看运行依赖与本地报告选项。"]
 };
-const lookupView = {protection:"claude", verify:"claude-test", stop:"claude"};
+const lookupView = {protection:"claude", verify:"claude", stop:"claude"};
+const routeAliases = {optimize:"claude", environment:"ip", "claude-test":"ip", monitor:"ip", rules:"ip"};
 const params = new URL(location.href).searchParams;
 const frag = location.hash.slice(1);
 let token = frag.startsWith("token=") ? new URLSearchParams(frag).get("token") : /^[A-Za-z0-9_-]{32,160}$/.test(frag) ? frag : "";
@@ -3607,7 +4092,7 @@ try {
 function readRoute(hash) {
   const slug=hash.replace(/^#/, "");
   const name=slug.startsWith("page=")?new URLSearchParams(slug).get("page"):slug;
-  return Object.prototype.hasOwnProperty.call(pages,name)||Object.prototype.hasOwnProperty.call(lookupView,name)?name:null;
+  return Object.prototype.hasOwnProperty.call(pages,name)||Object.prototype.hasOwnProperty.call(lookupView,name)||Object.prototype.hasOwnProperty.call(routeAliases,name)?name:null;
 }
 let routeName = readRoute(location.hash)||readRoute(params.get("view")||"")||"overview";
 if ("scrollRestoration" in history) history.scrollRestoration="manual";
@@ -3646,9 +4131,27 @@ function metric(label,value,note,tone="",locationValue=false) {
   card.append(elem("div",label,"caption"),elem("div",v,"value"+css),elem("span",note,"badge "+tone));
   $("overview").append(card);
 }
+let pendingRouteFocus=null;
+function placeRouteFocus() {
+  const route=pendingRouteFocus;
+  if (!healthy || !route || !state.platform) return;
+  const id=route==="verify"?"session-verify":route==="stop"?"session-stop":state.platform==="Darwin"?"session-acceptance":"session-start";
+  const target=$(id);
+  if (target.disabled || target.closest("[hidden]")) return;
+  requestAnimationFrame(()=>{
+    if (!healthy || pendingRouteFocus!==route || target.disabled || target.closest("[hidden]")) return;
+    const details=target.closest("details");
+    if (details) details.open=true;
+    if (!target.getClientRects().length) return;
+    pendingRouteFocus=null;
+    target.scrollIntoView({block:"center"});
+    target.focus({preventScroll:true});
+  });
+}
 function view() {
   routeName=readRoute(location.hash)||routeName;
-  currentPage=lookupView[routeName]|| (pages[routeName]?routeName:"overview");
+  const aliasMap=(typeof routeAliases==="object" && routeAliases)||{};
+  currentPage=aliasMap[routeName]||lookupView[routeName]||(pages[routeName]?routeName:"overview");
   const [title,desc]=pages[currentPage];
   write("page-title",title); write("page-description",desc);
   all("[data-page]").forEach(a=>{
@@ -3656,17 +4159,24 @@ function view() {
     else a.removeAttribute("aria-current");
   });
   all("[data-workspace]").forEach(el=>el.hidden=!el.dataset.workspace.split(" ").includes(currentPage));
-  if (lookupView[routeName]) {
-    requestAnimationFrame(()=>{ $("desktop-panel").scrollIntoView({block:"start"});
-       const id=routeName==="verify"?"session-verify":routeName==="stop"?"session-stop":state.platform==="Darwin"?"session-acceptance":"session-start";
-       if (id==="session-verify"||id==="session-stop") $("manual-controls").open=true;
-       if (!$(id).disabled) $(id).focus({preventScroll:true}); });
-  } else requestAnimationFrame(()=>scrollTo(0,0));
+  pendingRouteFocus=lookupView[routeName]?routeName:null;
+  if (!pendingRouteFocus) scrollTo(0,0);
   if (healthy) { renderState(); }
 }
 window.addEventListener("hashchange",view);
-window.addEventListener("pageshow",view);
-window.addEventListener("load",()=>requestAnimationFrame(()=>{if (!lookupView[routeName]) scrollTo(0,0);}),{once:true});
+window.addEventListener("pageshow",event=>{if (event.persisted) view();});
+document.addEventListener("click",event=>{
+  if (event.button!==0 || event.ctrlKey || event.metaKey || event.shiftKey || event.altKey) return;
+  const link=event.target.closest("a[href^='#']");
+  if (link && link.hash===location.hash && readRoute(link.hash)) {
+    event.preventDefault();
+    view();
+  }
+});
+// A user's own navigation wins if the initial preview is still loading.
+for (const event of ["pointerdown","keydown","wheel","touchstart"]) {
+  document.addEventListener(event,()=>{pendingRouteFocus=null;},{passive:true});
+}
 $("theme").onclick=()=>{
   const dark=document.documentElement.dataset.theme!=="dark";
   document.documentElement.dataset.theme=dark?"dark":"light";
@@ -3755,6 +4265,15 @@ function desktopRun(state) {
   const current=a && state.assessment_scope==="current" && a.version===state.version;
   const label=unavailable?"本轮启动失败，未取得结束报告":waiting?"本轮尚无结束报告":a?(current?"本轮报告":"历史报告"):"尚无桌面报告";
   const run={label,verdict:label,first:null,arms:[],layers:[],condition:waiting?"待本轮报告":"尚无桌面验收"};
+  if (!a && state.acceptance_progress?.kind==="macos_desktop_progress" &&
+      state.acceptance_progress.version===state.version && state.acceptance_progress.workflow==="one_click") {
+    const rows=workflowResults(state);
+    run.progress=state.acceptance_progress;
+    run.label="本轮阶段记录";
+    run.condition=rows[0][1];
+    run.verdict=rows[1][1];
+    return run;
+  }
   if (!a) return run;
   const verify=a.checks?.verify||{}, stop=a.checks?.stop||{};
   const beforeReady=["worker_not_started","exited_before_ready"].includes(a.phase);
@@ -3792,9 +4311,52 @@ function desktopRun(state) {
   else run.verdict="整轮未确认通过";
   return run;
 }
+function workflowConnection(plan, platform, preflight) {
+  const c=plan?.connection;
+  if (!c) return "";
+  if (platform==="Darwin" && c.state==="tunnel_sampled" && c.proxy_candidates===0) {
+    const stamp=preflight?.status==="pass" && preflight.at_utc ? "上次 VPN 预检通过 · "+localDate(preflight.at_utc)+"。":"";
+    return stamp+"已检测到活动隧道。可用已有 VPN 验收，无需填写节点；启动时将自动复核。";
+  }
+  if (platform==="Windows" && c.state==="preflight_ready" && c.proxy_candidates===0) {
+    return "已检测到可复用的 Windows 全隧道 VPN。无需填写节点；启动桌面隔离时将先验证出口并接管。";
+  }
+  if (c.proxy_candidates>0) return "已发现 "+c.proxy_candidates+" 个代理候选，启动时将验证所选连接。";
+  return c.message||"尚未确认网络路径。";
+}
+function workflowResults(data) {
+  const current=data.assessment_scope==="current" && data.assessment && data.assessment.version===data.version;
+  const job=data.job||{};
+  const progress=data.acceptance_progress;
+  const live=progress?.kind==="macos_desktop_progress" && progress.version===data.version && progress.workflow==="one_click";
+  if (!current && !live && job.action!=="acceptance") return [];
+  const report=current?data.assessment:live?progress:{};
+  const inFlight=live && job.status==="running";
+  const checks=report.checks||{};
+  const reasons={native_dns_unconfirmed:"系统 DNS 路径未确认",dns53_unconfirmed:"UDP 53 劫持未确认",
+    verify_unconfirmed:"断线验收未确认通过",
+    app_launch_expired:"测试启动信号超时",app_already_open:"已有 Claude 会话",app_launch_unconfirmed:"未确认本轮测试进程",
+    claude_sample_missing:"缺少 Claude 拒绝样本",restore_unconfirmed:"未确认网络恢复到启动前状态",
+    claude_leak:"检测到 Claude 直连",clear_dns:"检测到明文 DNS",capture_incomplete:"抓包证据不足"};
+  function result(check, pending) {
+    if (!check || ["incomplete","unobserved"].includes(check.status)) return pending;
+    const attempts=check.attempts||[], cause=attempts[attempts.length-1]?.cause;
+    return status(check.status)+(check.status==="fail" && reasons[cause]?" · "+reasons[cause]:"");
+  }
+  const pending=job.status==="running"?"待核验":"尚无本轮证据";
+  let verify=result(checks.verify,inFlight && report.window_closed?"采样已结束，正在核对证据":pending);
+  if (["app_launch_expired","app_already_open"].includes(report.app_launch) &&
+      !verify.includes(reasons[report.app_launch])) verify+=" · "+reasons[report.app_launch];
+  const stopPending=inFlight && report.waiting_for_exit?"等待 Claude 退出后自动恢复":
+    inFlight && checks.stop?.status==="incomplete"?"正在核对恢复":inFlight?"尚未开始恢复":
+    live?"恢复未确认 · 仅有阶段记录":pending;
+  return [["本轮防泄漏",verify],["本轮网络恢复",result(checks.stop,stopPending)]];
+}
 function renderState() {
   const h=state.health||{}, p=h.profile||{}, runtime=h.runtime||{}, local=h.local||{}, dns=h.dns||{}, risk=h.risk||{}, device=h.claude_interfaces||{};
-  const a=state.assessment||{}, verify=a.checks?.verify||{}, stop=a.checks?.stop||{}, attempt=last(verify.attempts), sample=attempt.sample||{}, path=sample.dns_path||{}, plan=state.plan, session=state.session||{}, deps=state.deps||{};
+  const run=desktopRun(state), condition=run.condition;
+  const progress=run.progress;
+  const a=state.assessment||progress||{}, verify=a.checks?.verify||{}, stop=a.checks?.stop||{}, attempt=last(verify.attempts), sample=attempt.sample||{}, path=sample.dns_path||{}, plan=state.plan, session=state.session||{}, deps=state.deps||{};
   const localRows=[["系统时区",local.timezone],["与出口时区核对",local.timezone_check],["系统语言 / 地区",local.locale],["与出口国家核对",local.locale_check]];
   const runtimeRows=[["系统",runtime.system||state.platform],["架构",runtime.architecture],["Python",runtime.python||deps.python],["sing-box",runtime.sing_box_version||(deps.sing_box?"已定位":deps.sing_box===false?"未定位":null)]];
   const dnsRows=[["默认解析器",dns.servers],["采样判断",dns.assessment],...(dns.routes||[]).map(r=>[r.server,r.interface])];
@@ -3804,7 +4366,6 @@ function renderState() {
   const targetRows=[["目标站回显",target.value],["目标报告的地区",target.region],["采样范围",target.scope],["来源",target.source],["采样时间",target.time?localDate(target.time):null],["状态",target.status]];
   const ipRows=[["公网地址",p.ip],["地址族",p.family],["采样来源",p.ip_source],["采样时间",localDate(h.sampled_at_utc)]];
   const ownerRows=[["国家 / 地区",[p.country_name,p.region].filter(Boolean)],["ASN",p.asn],["组织",p.org],["时区",p.timezone]];
-  const run=desktopRun(state), condition=run.condition;
   const receiptVersion=state.assessment?(a.version||"版本未记录"):"尚无桌面收据";
   const receiptEnd=a.ended_utc?localDate(a.ended_utc):state.assessment?"结束时间未记录":"尚无桌面收据";
   const receiptLabel=state.assessment?run.label+" "+receiptVersion+" · 结束 "+receiptEnd:run.label;
@@ -3813,6 +4374,13 @@ function renderState() {
   const teardownRows=captureTeardownRows(streams), nativeText=nativePathEvidence(sample);
   const pathRows=[["断线窗口",condition],["Claude 请求命中拒绝",sample.claude_rejects],["原生 DNS 回调",fact(path.native_result)],["原生 DNS 路径",nativeText],["独立 UDP 53 应答",fact(path.udp53_result)],["UDP 53 劫持记录",path.udp53_hijack]];
   const interfaceRows=Object.entries(device.interfaces||{}).map(([name,c])=>[name,"TCP "+display(c.tcp)+" · UDP "+display(c.udp)]);
+  const windows=state.platform==="Windows";
+  const nodeStatus={configured:"已读取配置，代理连通性待验证",placeholder:"仅校验了示例模板，本地优化可用",invalid:"节点配置无效，本地优化可用"}[h.desktop_preflight?.node_config];
+  const connection=plan?.connection;
+  if (windows) write("vpn-check","重新读取本机连接");
+  const canTryVPN=state.platform==="Darwin" && connection?.state==="tunnel_sampled" && connection.proxy_candidates===0;
+  const connectionRows=connection?[["本机网络路径",connection.message],["独立代理候选",canTryVPN?"0 个，可使用已连接的 VPN":connection.proxy_candidates==null?"未能完整读取":connection.proxy_candidates+" 个可进一步验证"+(connection.proxy_scan==="partial"?"（部分配置未能读取）":"")]]:[];
+  const preflightRows=windows&&nodeStatus?[["最近体检 · 节点",nodeStatus],["最近体检 · 网络操作","仅检测，未启动隔离"]]:[];
   const history=state.history||[];
   write("stamp",["当前工作台 "+(state.version||"版本未记录"),h.sampled_at_utc?localDate(h.sampled_at_utc):"本机尚无体检报告"].filter(Boolean).join(" · "));
   $("overview").replaceChildren();
@@ -3823,9 +4391,9 @@ function renderState() {
   metric("Claude 网卡连接",interfaceRows.length?interfaceRows.map(row=>row[0]).join(" · "):"—",device.status||"等待本机接口快照","",true);
   kv("overview-routes",[ipRows[0],["IP 风险",risk.label],["判定依据",risk.reasons]]);
   kv("overview-endpoints",[["体检进程访问 claude.ai",target.value],["原生 DNS 路径",nativeText],["断线验收",condition]]);
-  kv("overview-environment",[runtimeRows[0],runtimeRows[2],localRows[0],["浏览器独立采样","当前后端未采集"]]);
+  kv("overview-environment",[...connectionRows,runtimeRows[0],runtimeRows[2],localRows[0],...preflightRows,["浏览器独立采样","当前后端未采集"]]);
   kv("overview-geo",ownerRows);
-  kv("overview-quality",[["IP 风险",risk.label],["近期断线验收",condition],["停止恢复",status(stop.status)]]);
+  kv("overview-quality",[["IP 风险",risk.label],["近期断线验收",condition],["停止恢复",progress?run.verdict:status(stop.status)]]);
   kv("overview-history",[ipRows[2],ipRows[3],["已保存报告",history.length]]);
   write("ip-headline",p.ip||"尚无公网出口样本");
   write("ip-purity-value",risk.label); write("ip-purity-caption",risk.reasons||"等待本机风险判定");
@@ -3848,27 +4416,65 @@ function renderState() {
   if ((!mac && manual.dataset.platform!==state.platform) || dedicatedControl("verify") || dedicatedControl("stop")) manual.open=true;
   if (session.owns && session.active && state.job?.action==="acceptance" && state.job.status==="error") manual.open=true;
   manual.dataset.platform=state.platform||"";
+  const job=state.job||{};
+  const feedbackHost=$("desktop-panel").hidden ? ($("full-detection").hidden ? null : $("full-detection")) : $("session-progress");
+  if (feedbackHost) {
+    if ($("job-feedback").parentElement!==feedbackHost) feedbackHost.append($("job-feedback"));
+  } else {
+    const hero=$("workspace").firstElementChild;
+    if ($("job-feedback").previousElementSibling!==hero) hero.after($("job-feedback"));
+  }
+  const configSummary=!planReady ? (job.action==="preview" && job.status==="error" ? "配置检查未完成。" : "正在自动检查本机配置…") :
+    !plan.scanned?.length ? "未发现受支持的 Claude 配置文件，无需修改。" :
+    plan.files.length ? "有 "+plan.files.length+" 个文件列入修复方案，可核对下方差异。" : "已检查本机 Claude 配置，无需修改。";
+  write("workflow-config",configSummary);
+  const connectionText=workflowConnection(plan,state.platform,state.vpn_preflight);
+  $("workflow-connection").hidden=!connectionText;
+  if (connectionText) write("workflow-connection",connectionText);
+  kv("workflow-results",workflowResults(state));
   $("session-plan").hidden=!needsRepair;
   showEdits($("session-plan-files"),needsRepair?plan.files:[]);
   write("session-start",needsRepair?"按此方案优化并启动隔离":"启动桌面隔离");
+  $("session-start").className=windows?"button":"theme";
+  write("session-acceptance",needsRepair?"一键检测并修复优化":"一键检测并优化");
   const planDescription=needsRepair?" session-plan-scope session-plan-files":"";
   $("session-start").setAttribute("aria-describedby","manual-scope"+planDescription);
   $("session-acceptance").setAttribute("aria-describedby","session-scope"+planDescription);
+  const stepIntro=needsRepair?"配置体检与备份修复":"确认配置无需改动";
   write("session-scope",otherControl?(mac?"此窗口未持有原会话的控制权限。重新打开入口 3 可连接仍在运行的原工作台后台。若原后台已退出且隔离仍在运行，请先按 ⌘Q 退出 Claude，再按 README 的独立恢复说明操作。":"此窗口会核实已有隔离实例的身份。验收会拒绝 Claude 请求 10 秒；停止会撤销该实例并核对默认路由与 DNS。"):
-    (mac?"一键验收需要一次 macOS 系统认证。工作台将建立项目 TUN，打开正式 Claude，在 10 秒窗口内检测真实请求，随后请求退出本轮打开的 Claude，并核对默认路由与 DNS 的恢复。请保持现有 VPN 在线。":"启动时需要系统授权。工作台将建立项目 TUN 并打开 Claude。验收会拒绝 Claude 请求 10 秒，停止时撤销本轮隔离并核对默认路由与 DNS。"));
-  const job=state.job||{};
-  let hint=otherControl?(mac?"请使用启动本轮隔离的工作台。":"验收前先在 Claude 加载在线内容，停止前请完全退出 Claude。"):session.active?"手动隔离已就绪，可在下方继续验收或恢复。":mac?"Claude 已打开时，请先保存工作并退出；验收期间请保持测试窗口空闲。":"请保存 Claude 中的工作。";
-  if (!planReady && !otherControl && !session.active) hint=job.status==="error"?"配置预览未完成，请在「修复与优化」重新预览。":"等待读取本地配置，预览就绪后即可启动。";
+    (mac?"点击一次即可自动完成："+stepIntro+"、公网/DNS 与 VPN 体检、macOS 弹窗一次授权隔离并启动 Claude、10 秒断线防泄漏验证，随后自动退出本轮 Claude 并恢复原网络。请保持原 VPN 在线。":
+    windows?(connection?.can_preflight && connection?.proxy_candidates===0?"已检测到可复用的 Windows 活动 VPN。请在下方手动启动隔离、执行 10 秒断线验收并恢复原网络。":"Windows 桌面隔离支持复用全隧道 VPN 或验证代理连接，请在下方手动启动、验收与恢复。"):"本机可使用环境体检。桌面隔离支持 macOS 和 Windows。"));
+  let hint=otherControl?(mac?"请使用启动本轮隔离的工作台。":"验收前先在 Claude 加载在线内容，停止前请完全退出 Claude。"):session.active?(windows?"上次启动已通过隔离进程认证，可点「10 秒断线验收」核对实际保护。":"手动隔离已就绪，可在下方继续验收或恢复。"):mac?"Claude 已打开时，请先保存工作并退出；验收期间请保持测试窗口空闲。":"保存工作并从系统托盘完全退出 Claude，然后点「启动桌面隔离」并按 UAC 提示授权。工作台会重新打开 Claude。";
+  if (!mac && !windows) hint="";
+  if (windows && connection?.proxy_candidates===0 && !connection?.can_preflight && !session.active && !otherControl) hint="本轮没有可供 Windows 隔离验证的代理。可以展开「手动隔离与连接设置」检测或导入连接。";
+  if (windows && connection?.proxy_candidates===0 && connection?.can_preflight && !session.active && !otherControl) hint="已识别可复用的活动 VPN。请保存并从系统托盘完全退出 Claude，再点「启动桌面隔离」并按 UAC 提示授权。";
+  if (!planReady && !otherControl && !session.active) hint=job.status==="error"?"请在下方「配置详情与备份」重新读取配置。":"";
+  if (planReady && (mac||windows) && !deps.sing_box && !session.active) hint="桌面隔离需要 sing-box。"+(deps.install||"请先安装后重新打开工作台。");
+  if (job.action!=="preview" && job.status==="running") {
+    if (job.prompt?.message) hint=job.prompt.message;
+    else if (job.action==="acceptance") {
+      const rawLines=job.text||[];
+      const authPending=rawLines.some(t=>/系统弹窗|授权|管理员/.test(t));
+      hint=progress?.waiting_for_exit?"阶段 4/4：正在等待测试用 Claude 退出并自动恢复原网络（若需手动中止可展开下方「手动隔离与连接设置」点「停止与恢复」）…":
+        progress?.window_closed?"阶段 3/4：10 秒断线采样已结束，正在核对 DNS 加密路径与抓包防泄漏证据…":
+        session.active?"阶段 2/4：隔离已就绪，正在启动测试用 Claude 并进行 10 秒断线防泄漏检测…":
+        authPending?"阶段 1/4：请在 macOS 系统弹窗中完成一次管理员授权…":
+        rawLines.slice(-1)[0] || "阶段 1/4：正在执行配置体检、公网出口/DNS 检测与 VPN 预检…";
+    } else {
+      hint=job.text?.slice(-1)[0] || (actionNames[job.action]||"任务")+"中…";
+    }
+  }
+  if (job.status==="error" && job.last_error) hint=job.last_error;
   if (["acceptance","start","verify","stop"].includes(job.action)) {
     if (job.status==="error") hint=job.last_error||"此操作未完成，请查看工作台记录。";
-    else if (job.status==="running") hint=job.prompt?.message || job.text?.slice(-1)[0] || actionNames[job.action]+"中…";
     else if (job.action==="verify" && job.status==="done") hint=(job.text||[]).filter(line=>/^(?:PASS|FAIL)\b/.test(line)).pop() || "验收窗口已结束。";
     if (job.action==="verify" && job.status==="done" && session.active) hint+=(mac?" 请按 ⌘Q 完全退出 Claude":" 请完全退出 Claude")+"，再点「停止与恢复」。";
     if (job.action==="stop" && job.status==="done") hint=job.text?.slice(-1)[0] || "停止任务已结束，请查看本次桌面收据。";
     if (job.action==="acceptance" && job.status==="done") hint=run.verdict;
   }
   if ($("session-hint").textContent!==hint) write("session-hint",hint);
-  kv("session-detail",[["本工作台隔离会话",otherControl?(mac?"此窗口未持有会话":"此窗口尚未确认会话，系统会核实"):session.active?(session.owns?"已启动，本页可管理":"已检测到其他会话"):"本窗口未持有活动会话"],
+  kv("session-detail",[["本工作台隔离会话",otherControl?(mac?"此窗口未持有会话":"此窗口尚未确认会话，系统会核实"):session.active?(windows?"已收到本轮 Windows TUN 启动确认":session.owns?"已启动，本页可管理":"已检测到其他会话"):"本窗口未持有活动会话"],
+    ...connectionRows,...preflightRows,
     ["报告范围",receiptLabel],...(state.assessment?[["整轮结果",run.verdict],...(run.first?[["首次对照失败",run.first]]:[]),["10 秒断线验收",condition],["停止恢复",status(stop.status)]]:[])]);
   $("bridge-detail").hidden=!run.arms.length;
   kv("bridge-arms",run.arms);
@@ -3880,24 +4486,21 @@ function renderState() {
   cells("stream-rows",streamRows,5,"尚无可用的物理网卡采样");
   $("capture-teardown").hidden=!teardownRows.length;
   cells("teardown-rows",teardownRows,5);
-  kv("monitor-route-summary",[ipRows[0],...dnsRows]);kv("monitor-endpoint-summary",pathRows);
-  const claudeSummary=$("claude-routes"); claudeSummary.replaceChildren();
-  [["本机体检出口",p.ip,p.ip_source],["体检进程访问 claude.ai",target.value,target.note],["桌面断线验收",condition,receiptLabel]].forEach(([label,v,cap])=>{
-    const e=elem("article","","card panel");e.append(elem("h3",label),elem("div",display(v),"route-value"),elem("p",display(cap)));claudeSummary.append(e);
-  });
-  kv("claude-score",[["风险等级",risk.label],["适用对象","本机体检进程出口"]]);
-  kv("claude-owner",ownerRows);kv("claude-risk",[["最新收据",condition],["拒绝次数",sample.claude_rejects]]);
-  kv("claude-http",targetRows);kv("claude-http-detail",[["Claude Desktop 实际出口","此项探针由体检进程发起。桌面应用需单独取证。"],["桌面拒绝样本",sample.claude_rejects]]);
-  kv("claude-dns",pathRows.slice(2));kv("claude-dns-detail",dnsRows);kv("claude-rtc",[["STUN 数据","开源后端未采集"]]);
-  const extra=$("claude-extra-routes"); extra.replaceChildren(elem("p","Claude 端点、IPv6 和浏览器出口需各自的真实样本。"));
-  kv("claude-owner-detail",[...ownerRows,ipRows[2]]);kv("claude-client",[["采样状态",device.status],["采样时间",localDate(device.sampled_at_utc)],...interfaceRows]);
-  kv("claude-device",[["本页窗口",innerWidth+" × "+innerHeight],["浏览器语言",navigator.language],["浏览器时区",Intl.DateTimeFormat().resolvedOptions().timeZone]]);
-  kv("claude-history",[["最近桌面收据",localDate(a.ended_utc)],["断线验收",condition]]);kv("claude-next",[["当前操作",hint]]);
   kv("local-check",localRows);kv("runtime-check",runtimeRows);kv("process-observation",[["状态",device.status],...interfaceRows]);
   kv("deps",[...runtimeRows,["安装指引",deps.install]]);
   kv("settings-facts",[["本机服务",state.mode],["版本",state.version],["已保存报告",history.length]]);
-  const planRows=plan?[["已扫描文件",plan.scanned?.length?plan.scanned:"没有发现受支持的本地配置"],["本次修改文件",(plan.files||[]).length],["最近备份",plan.rollback?"可回滚":"没有可回滚事务"]]:[["当前状态","尚未生成本次预览"]];
-  kv("repair-preview",planRows);write("quick-repair-description",!plan?"等待读取本地配置。":plan.files?.length?"请核对下方差异。点击授权后将备份原始文件，移除所列字段并校验写入结果。":"无需修改。");
+  const repair=$("quick-repair");
+  if (repair.dataset.page!==currentPage) {
+    repair.dataset.page=currentPage;
+    repair.open=currentPage==="claude" && (routeName==="optimize" || !!plan?.files?.length);
+  }
+  if (!planReady && job.action==="preview" && job.status==="error") repair.open=true;
+  $("repair-grant").hidden=!plan?.files?.length;
+  $("repair-rollback").hidden=!plan?.rollback || !plan.restore_files?.length;
+  $("plan-detail").hidden=!plan?.files?.length && !plan?.restore_files?.length;
+  const planRows=plan?[["已扫描文件",plan.scanned?.length?plan.scanned:"没有发现受支持的本地配置"],["待修改文件",(plan.files||[]).length],["最近备份",plan.rollback?"可回滚":"没有可回滚事务"]]:[["当前状态","尚未生成本次预览"]];
+  const retainedRows=(plan?.retained_proxies||[]).map(f=>["保留的代理设置 · "+f.name,(f.fields||[]).join("、")]);
+  kv("repair-preview",[...connectionRows,...planRows,...retainedRows]);write("quick-repair-description",!plan?"等待读取本地配置。":plan.files?.length?"请核对下方差异。点击授权后将备份原始文件，移除所列字段并校验写入结果。":"无需修改。");
   showPlan($("plan-files"),plan);
   const resolution=$("resolution-items"); resolution.replaceChildren();
   [[risk.label,"#ip","查看 IP 证据"],[plan?plan.files?.length?"本地配置存在待优化字段":"当前预览无需修改":"等待配置扫描","#optimize","查看本机方案"],[condition,"#protection","查看桌面验收"]].forEach(([v,href,txt])=>{
@@ -3906,6 +4509,7 @@ function renderState() {
   cells("optimization-assessment-rows",[["配置冲突","受支持的 Claude 配置",plan?plan.files.length+" 个文件有差异":"尚未预览"],["原始字节备份","最近配置事务",plan ? plan.rollback?"可回滚":"没有可回滚事务":"尚未预览"],["桌面隔离与恢复","实际 Claude 请求与系统快照",condition]],3);
   renderHistory(); renderCoverage(); renderChart(); renderJob(); renderPreview();
   syncButtons();
+  placeRouteFocus();
 }
 function showEdits(node,files) {
   node.replaceChildren();
@@ -3945,12 +4549,12 @@ function renderPreview() {
   }
   node.hidden=!message;
   if (node.textContent!==message) node.textContent=message;
-  write("repair-now",running?"正在预览…":"预览优化方案");
+  write("repair-now",running?"正在读取…":"重新读取配置");
 }
 function renderJob() {
   const j=state.job||{};
   const labels={idle:"工作台就绪",running:"执行中",done:"已结束",error:"失败"};
-  write("detection-status",j.action?(actionNames[j.action]||j.action)+" · "+(labels[j.status]||display(j.status))+(j.status==="error"&&j.last_error?" · "+j.last_error:""):"可检测本机出口、DNS、Claude 环境与配置差异。");
+  write("detection-status",j.action?(actionNames[j.action]||j.action)+" · "+(labels[j.status]||display(j.status))+(j.status==="error"&&j.last_error?" · "+j.last_error:""):"仅做只读联网体检（不改配置、不启隔离），或点上方主按钮一键检测并优化。");
   $("detection-details").hidden=!j.text?.length;
   $("panel-stages").replaceChildren(...(j.text||[]).map(line=>elem("li",line)));
   const prompt=j.prompt||null, nextId=prompt?String(prompt.id):"";
@@ -4070,12 +4674,15 @@ $("monitor-series").onchange=()=>{plotChoice=null;renderChart()};$("monitor-samp
 function actionAllowed(key) {
   if (!healthy||busy) return false;
   const job=state.job||{}, ses=state.session||{}, plan=state.plan;
-  if (job.status==="running") return false;
+  if (job.status==="running") {
+    const waitingExit = state.acceptance_progress?.kind==="macos_desktop_progress" && state.acceptance_progress?.waiting_for_exit===true;
+    if (!(key==="stop" && job.action==="acceptance" && ses.active && ses.owns && waitingExit)) return false;
+  }
   if (key==="apply")return !!(plan?.id&&plan.files?.length&&!ses.active);
   if (key==="rollback")return !!(plan?.id&&plan.rollback&&plan.restore_files?.length&&!ses.active);
   if (key==="start" || key==="acceptance")return (key!=="acceptance" || state.platform==="Darwin") && !ses.active && !dedicatedControl("verify") && !dedicatedControl("stop") && !!state.deps?.sing_box && !!plan?.id && Array.isArray(plan.files);
   if (key==="verify"||key==="stop")return !!(ses.active&&ses.owns) || (state.platform==="Windows" && dedicatedControl(key));
-  if (key==="vpn_check") return !ses.active && /Darwin|macOS/i.test(state.platform||"");
+  if (key==="vpn_check") return !ses.active && /Darwin|macOS|Windows/i.test(state.platform||"");
   if (key==="setup")return !ses.active;
   return true;
 }
@@ -4095,6 +4702,7 @@ async function action(body) {
 }
 function activate(key) {
   if (!actionAllowed(key)) return;
+  if (key==="vpn_check" && state.platform==="Windows") key="preview";
   const body={action:key};
   if (["apply","rollback","acceptance","start","verify","stop"].includes(key)) body.confirmed=true;
   if (key==="apply" || key==="rollback" || key==="acceptance") body.plan_id=state.plan.id;

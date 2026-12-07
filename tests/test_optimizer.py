@@ -27,7 +27,8 @@ class OptimizeTests(unittest.TestCase):
                          b'"API_KEY":"private-token","NODE_TLS_REJECT_UNAUTHORIZED":"0"}}},'
                          b'\r\n "preferences": { "proxy": "keep" }\r\n}\r\n')
         self.desktop.write_bytes(self.original)
-        self.settings.write_bytes(b'{ "env": {"no_proxy":"*","HTTPS_PROXY":"private2","KEEP":"\\u6c49"} }')
+        self.settings.write_bytes(b'{ "env": {"no_proxy":"*","HTTPS_PROXY":"private2",'
+                                  b'"NODE_TLS_REJECT_UNAUTHORIZED":0,"KEEP":"\\u6c49"} }')
         self.log = io.StringIO()
         self.out = contextlib.redirect_stdout(self.log)
         self.out.__enter__()
@@ -49,6 +50,10 @@ class OptimizeTests(unittest.TestCase):
         self.assertFalse(self.backups.exists())
         self.assertEqual(self.desktop.read_bytes(), self.original)
         self.assertIn('"HTTP_PROXY"', self.log.getvalue())
+        self.assertIn("已保留代理与绕过设置", self.log.getvalue())
+        removed = [line for line in self.log.getvalue().splitlines() if line.startswith("- ")]
+        self.assertEqual(len(removed), 2)
+        self.assertTrue(all("NODE_TLS_REJECT_UNAUTHORIZED" in line for line in removed))
         for token in ("secret-url", "private-token", "private2"):
             self.assertNotIn(token, self.log.getvalue())
 
@@ -61,9 +66,8 @@ class OptimizeTests(unittest.TestCase):
     def test_apply_and_byte_exact_rollback(self):
         other = self.settings.read_bytes()
         self.apply()
-        self.assertEqual(self.settings.read_bytes(), b'{ "env": {"KEEP":"\\u6c49"} }')
-        self.assertEqual(self.desktop.read_bytes(), self.original.replace(b'"HTTP_PROXY":"secret-url",', b'')
-                         .replace(b',"NODE_TLS_REJECT_UNAUTHORIZED":"0"', b''))
+        self.assertEqual(self.settings.read_bytes(), other.replace(b'"NODE_TLS_REJECT_UNAUTHORIZED":0,', b''))
+        self.assertEqual(self.desktop.read_bytes(), self.original.replace(b',"NODE_TLS_REJECT_UNAUTHORIZED":"0"', b''))
         directory, manifest = next(opt.history())
         self.assertEqual(manifest["state"], "applied")
         self.assertEqual(manifest["files"][0]["before"], hashlib.sha256(self.original).hexdigest())
@@ -81,6 +85,24 @@ class OptimizeTests(unittest.TestCase):
             opt.optimize()
         self.assertFalse(self.backups.exists())
         self.assertIn("无需修改", self.log.getvalue())
+
+    def test_proxy_settings_are_only_reported_and_remain_byte_exact(self):
+        self.settings.unlink()
+        raw = (b'\xef\xbb\xbf{\r\n "proxyServer":"http://user:fixture@proxy.example.invalid:8000", '
+               b'"proxyBypassRules":"localhost", "proxy":{"custom":"intent unknown"}, '
+               b'"env":{"ALL_PROXY":"socks5://proxy.example.invalid:1080","NO_PROXY":"*"},'
+               b'"mcpServers":{"private-server-name":{"env":{"https_proxy":"some-opaque-value"}}}}\r\n')
+        self.desktop.write_bytes(raw)
+        kept = []
+        self.assertEqual(opt.scan(retained_proxies=kept), [])
+        self.assertEqual(kept, [{"name": self.desktop.name, "fields": sorted(
+            ["proxyServer", "proxyBypassRules", "proxy", "ALL_PROXY", "NO_PROXY", "https_proxy"])}])
+        with patch("builtins.input", side_effect=AssertionError):
+            opt.optimize()
+        self.assertFalse(self.backups.exists())
+        self.assertEqual(self.desktop.read_bytes(), raw)
+        for private in ("proxy.example.invalid", "user:fixture", "private-server-name", "some-opaque-value"):
+            self.assertNotIn(private, self.log.getvalue())
 
     def test_changed_plan_after_preview(self):
         def change(_):
@@ -198,7 +220,7 @@ class PrepareTests(unittest.TestCase):
         example = (runner.ROOT / "nodes.example.json").read_bytes()
         (self.root / "nodes.example.json").write_bytes(example)
         self.path = self.root / "claude_desktop_config.json"
-        self.original = b'{"proxyServer":"private-url","ordinary":"keep"}\r\n'
+        self.original = b'{"proxyServer":"private-url","env":{"NODE_TLS_REJECT_UNAUTHORIZED":"0"},"ordinary":"keep"}\r\n'
         self.path.write_bytes(self.original)
         self.backups = self.root / "backups"
         self.override(runner, "ROOT", self.root)
@@ -239,7 +261,7 @@ class PrepareTests(unittest.TestCase):
     def test_single_consent_apply_no_conflict_and_recover(self):
         with patch("builtins.input", return_value="YES") as confirm:
             self.assertEqual(self.cli(), 0)
-            self.assertEqual(self.path.read_bytes(), b'{"ordinary":"keep"}\r\n')
+            self.assertEqual(self.path.read_bytes(), b'{"proxyServer":"private-url","env":{},"ordinary":"keep"}\r\n')
             self.assertEqual(self.cli(), 0)
         confirm.assert_called_once()
         self.assertEqual(len(list(self.backups.glob("txn-*"))), 1)
@@ -279,14 +301,43 @@ class DashboardTests(unittest.TestCase):
         self.addCleanup(tmp.cleanup)
         root = Path(tmp.name).resolve()
         self.file = root / "desktop.json"
-        self.original = b'{"proxyServer":"hidden-fixture","theme":"light"}\r\n'
+        self.original = b'{"proxyServer":"hidden-fixture","env":{"NODE_TLS_REJECT_UNAUTHORIZED":"0"},"theme":"light"}\r\n'
         self.file.write_bytes(self.original)
         for change in (patch.object(runner, "ROOT", root), patch.object(opt, "BACKUPS", root / "backups"),
                        patch.object(opt, "targets", return_value={"desktop": self.file}),
+                       patch.object(runner.runtime, "mac_connection_overview", return_value={
+                           "state": "tunnel_sampled", "message": "两条 IPv4 系统选路使用同一隧道"}),
+                       patch.object(runner.runtime, "win_connection_overview", return_value={
+                           "state": "full_unverified", "message": "检测到已有隧道，归属待确认", "can_preflight": False}),
+                       patch.object(runner.runtime, "discover_nodes", return_value=([], [])),
                        patch.object(runner, "mac_claude_running", return_value=False)):
             change.start()
             self.addCleanup(change.stop)
         self.model = runner.DashboardState()
+
+    def test_desktop_connection_preview_needs_no_node_and_never_votes_on_isolation(self):
+        from itertools import product
+        r = self.runner
+        platforms = (("Windows", "full_unverified"), ("Darwin", "tunnel_sampled"))
+        discoveries = (([], []), ([], ["系统手动代理状态未知"]), RuntimeError("private detail"))
+        for (system, expected), discovery in product(platforms, discoveries):
+            with self.subTest(system=system, discovery=discovery), patch.object(r.platform, "system", return_value=system), \
+                    patch.object(r.runtime, "discover_nodes", side_effect=[discovery]), \
+                    patch.object(r.env, "probe_node", side_effect=AssertionError("external probe")), \
+                    patch.object(r, "windows_run", side_effect=AssertionError("system change")):
+                self.model.preview()
+                plan = self.model.state()["plan"]
+                self.assertEqual(plan["connection"]["state"], expected)
+                self.assertEqual(plan["connection"]["proxy_scan"],
+                                 "unknown" if isinstance(discovery, Exception) else ("partial" if discovery[1] else "ok"))
+                self.assertEqual(plan["connection"]["proxy_candidates"], None if isinstance(discovery, Exception) else 0)
+                self.assertEqual(plan["retained_proxies"], [{"name": self.file.name, "fields": ["proxyServer"]}])
+                self.assertEqual(plan["files"][0]["fields"], ["env.NODE_TLS_REJECT_UNAUTHORIZED"])
+                self.assertNotIn("private detail", json.dumps(plan))
+                self.assertNotIn("hidden-fixture", json.dumps(plan))
+                self.assertEqual(self.file.read_bytes(), self.original)
+                self.assertFalse(opt.BACKUPS.exists())
+                self.assertFalse(self.model.active)
 
     def settle(self):
         import time
@@ -294,6 +345,60 @@ class DashboardTests(unittest.TestCase):
         while self.model.job["status"] == "running" and time.monotonic() < limit:
             time.sleep(0.01)
         return self.model.job["status"]
+
+    def test_windows_launcher_completion_and_partial_failure_keep_only_confirmed_session(self):
+        from unittest.mock import Mock
+        r = self.runner
+        cases = (
+            (True, 0, "", True, None),
+            (True, 1, "FAIL — TUN 保持在线；自动打开 Claude 未确认", True, "自动打开 Claude 未确认"),
+            (False, 1, "FAIL — Windows 隔离未启动：未发现可验证的节点", False, "未发现可验证的节点"),
+            (False, 0, "", False, "未收到 Windows 隔离启动确认"),
+        )
+        for authenticated, code, error, active, expected_error in cases:
+            with self.subTest(authenticated=authenticated, code=code):
+                model = r.DashboardState()
+                def launch(argv, **opts):
+                    marker = opts["env"]["CLAUDE_CARE_WINDOWS_START_RECEIPT"]
+                    lines = ["READY — Windows TUN 在线，normal", "CC-WINDOWS-READY unrelated"]
+                    if authenticated:
+                        lines.append("CC-WINDOWS-READY " + marker)
+                    if error:
+                        lines.append(error)
+                    child = Mock(stdin=io.StringIO(), stdout=io.StringIO("\n".join(lines)))
+                    child.wait.return_value = code
+                    return child
+                with patch.object(r.platform, "system", return_value="Windows"), \
+                        patch.object(r.subprocess, "Popen", side_effect=launch), \
+                        self.assertRaisesRegex(RuntimeError, expected_error) if expected_error else contextlib.nullcontext():
+                    model.run_page_process("start", model.job, None, None)
+                self.assertEqual(model.active, active)
+                self.assertIsNone(model.session_child)
+                self.assertNotIn("CC-WINDOWS-READY", str(model.job["text"]))
+                self.assertNotIn("网络进程已退出", str(model.job["text"]))
+
+    def test_windows_start_requires_authentication_ready_and_saved_session_before_ack(self):
+        from unittest.mock import MagicMock, Mock
+        r = self.runner
+        secret, server, client = "00" * 32, "1" * 64, "2" * 64
+        proof = r.win_mac(secret, f"server:{server}:{client}:start")
+        ready = "READY — Windows TUN 在线，normal"
+        for response, message, persist_ok, success in (
+                (proof, ready, True, True), ("wrong-proof", ready, True, False),
+                (proof, "PASS", True, False), (proof, ready, False, False)):
+            with self.subTest(response=response, message=message, persist=persist_ok):
+                peer = MagicMock()
+                peer.makefile.return_value = io.BytesIO(f"{server}\n{response}\n{message}\n".encode())
+                save = Mock(side_effect=None if persist_ok else OSError("state unavailable"))
+                out = io.StringIO()
+                with patch.object(r.socket, "create_connection", return_value=peer), \
+                        patch.object(r.secrets, "token_hex", return_value=client), \
+                        contextlib.redirect_stdout(out), \
+                        contextlib.nullcontext() if success else self.assertRaises((OSError, RuntimeError)):
+                    r.win_request({"port": 1, "secret": secret}, "start", on_ready=save)
+                self.assertEqual(save.called, response == proof and message == ready)
+                self.assertEqual(any(c.args == (b"ACK\n",) for c in peer.sendall.call_args_list), success)
+                self.assertEqual(ready in out.getvalue(), success)
 
     def test_public_shell_private_api_and_origin(self):
         import http.client
@@ -326,7 +431,7 @@ class DashboardTests(unittest.TestCase):
                 self.assertEqual(self.settle(),"done")
                 state=json.loads(send("GET","/api/state",**headers)[1])
                 self.assertNotIn("hidden-fixture",json.dumps(state))
-                self.assertEqual(state["plan"]["files"][0]["fields"],["proxyServer"])
+                self.assertEqual(state["plan"]["files"][0]["fields"],["env.NODE_TLS_REJECT_UNAUTHORIZED"])
                 self.assertEqual(self.file.read_bytes(),self.original)
                 conn.close()
             finally:
@@ -360,7 +465,7 @@ class DashboardTests(unittest.TestCase):
                 self.model.action({"action":"apply","confirmed":True,"plan_id":"wrong"})
             self.model.action({"action":"apply","confirmed":True,"plan_id":plan})
             self.assertEqual(self.settle(), "done")
-            self.assertEqual(json.loads(self.file.read_bytes()), {"theme":"light"})
+            self.assertEqual(json.loads(self.file.read_bytes()), {"proxyServer":"hidden-fixture", "env":{}, "theme":"light"})
             with self.assertRaises(ValueError):
                 self.model.action({"action":"rollback","confirmed":True,"plan_id":plan})
             self.model.action({"action":"rollback","confirmed":True,"plan_id":self.model.plan["id"]})
@@ -384,7 +489,7 @@ class DashboardTests(unittest.TestCase):
         def check_before_start(op, job):
             self.assertEqual(op, "start")
             self.assertEqual(opt.digest(self.file.read_bytes()), files[0]["after"])
-            self.assertEqual(json.loads(self.file.read_bytes()), {"theme": "light"})
+            self.assertEqual(json.loads(self.file.read_bytes()), {"proxyServer":"hidden-fixture", "env":{}, "theme":"light"})
             [(backup, manifest)] = opt.history()
             self.assertEqual(manifest["state"], "applied")
             self.assertEqual(next(backup.glob("*.original")).read_bytes(), self.original)
@@ -594,6 +699,127 @@ if(actionAllowed("acceptance")) throw Error("missing plan");
 """
         subprocess.run([node, "-"], input=setup + js + exercise, text=True, capture_output=True, timeout=5, check=True)
 
+    def test_overview_contains_authorization_and_only_current_results(self):
+        from html.parser import HTMLParser
+        import shutil
+        import subprocess
+
+        class WorkflowHTML(HTMLParser):
+            def __init__(self):
+                super().__init__()
+                self.section = None
+                self.scopes = {}
+                self.locations = {}
+
+            def handle_starttag(self, tag, attrs):
+                attrs = dict(attrs)
+                if tag == "section":
+                    self.section = attrs.get("id")
+                    self.scopes[self.section] = attrs.get("data-workspace", "").split()
+                if "id" in attrs:
+                    self.locations[attrs["id"]] = self.section
+
+            def handle_endtag(self, tag):
+                if tag == "section":
+                    self.section = None
+
+        html = self.runner.DASHBOARD_HTML
+        page = WorkflowHTML()
+        page.feed(html)
+        self.assertIn("overview", page.scopes["desktop-panel"])
+        self.assertLess(html.index('id="desktop-panel"'), html.index('id="full-detection"'))
+        for control in ("session-acceptance", "session-plan-files", "session-progress",
+                        "workflow-results", "repair-grant", "repair-rollback", "node-setup", "vpn-check"):
+            self.assertEqual(page.locations[control], "desktop-panel", control)
+            self.assertEqual(html.count('id="'+control+'"'), 1)
+        node = shutil.which("node")
+        if not node:
+            self.skipTest("需要可选的 Node.js 核对浏览器状态展示")
+        js = html[html.index("function workflowConnection("):html.index("function renderState()")]
+        examples = """
+const localDate=s=>"LOCAL "+s, status=s=>s.toUpperCase();
+const plan={connection:{state:"tunnel_sampled",proxy_candidates:0,message:"本地隧道"}};
+const preflight={status:"pass",at_utc:"2026-01-01T02:03:04Z"};
+const observed=workflowConnection(plan,"Darwin",preflight);
+if(!observed.includes("上次") || !observed.includes(localDate(preflight.at_utc)) ||
+   !observed.includes("无需填写节点")) throw Error("preflight time or independent node hint");
+if(workflowConnection(plan,"Darwin",null).includes("通过")) throw Error("unsampled pass");
+if(workflowConnection(plan,"Windows",preflight).includes("已有 VPN 验收")) throw Error("Windows");
+const state={version:"latest",job:{action:"acceptance",status:"done"},assessment_scope:"current",
+  assessment:{version:"latest",checks:{verify:{status:"fail"},stop:{status:"pass"}}}};
+const values=()=>workflowResults(state).map(row=>row[1]).join(",");
+if(values()!=="FAIL,PASS") throw Error("separate results");
+state.assessment_scope="history";
+if(values().includes("PASS")) throw Error("stale receipt");
+state.assessment_scope="current"; state.assessment.version="previous";
+if(values().includes("PASS")) throw Error("old version");
+state.job={action:"preview",status:"done"};
+if(values()!=="") throw Error("preview fabricated a test");
+state.job={action:"acceptance",status:"running"}; state.assessment_scope="pending";
+const live=state.acceptance_progress={kind:"macos_desktop_progress",workflow:"one_click",version:"latest",
+  window_closed:true,checks:{verify:{status:"incomplete"},stop:{status:"unobserved"}}};
+if(!values().includes("采样已结束") || values().includes("PASS")) throw Error("cutoff without evidence");
+live.checks.verify={status:"fail",attempts:[{cause:"native_dns_unconfirmed"}]};
+live.app_launch="app_already_open";live.waiting_for_exit=true;
+if(!values().includes("FAIL · 系统 DNS 路径未确认 · 已有 Claude 会话,等待 Claude 退出")) throw Error("independent failure while waiting");
+live.waiting_for_exit=false;live.checks.stop={status:"incomplete"};live.checks.verify={status:"pass"};
+live.app_launch="owned";
+if(values()!=="PASS,正在核对恢复") throw Error("verify before restore");
+live.version="previous"; if(values().includes("PASS")) throw Error("stale progress");
+"""
+        subprocess.run([node, "-"], input=js+examples, text=True, capture_output=True, timeout=5, check=True)
+
+    def test_deep_link_waits_for_ready_control_and_revisits_without_stealing_focus(self):
+        import shutil
+        import subprocess
+        node = shutil.which("node")
+        if not node:
+            self.skipTest("需要可选的 Node.js 运行工作台导航回归")
+        html = self.runner.DASHBOARD_HTML
+        navigation = html[html.index("let pendingRouteFocus="):html.index('$("theme").onclick=')]
+        self.assertIn("placeRouteFocus()", html[html.index("function renderState()"):html.index("function showEdits(")])
+        fixture = """
+const frames=[], events={}, routeEvents={}, manual={open:false}, visited=[];
+const window={addEventListener:(key,fn)=>{routeEvents[key]=fn;}};
+const document={addEventListener:(key,fn)=>{events[key]=fn;}};
+const lookupView={protection:"claude",verify:"claude-test",stop:"claude"};
+const pages={overview:[],claude:[],"claude-test":[]};
+const location={hash:"#page=protection"};
+let routeName="protection",currentPage,healthy=false,state={};
+const readRoute=hash=>hash.replace("#page=","");
+const all=()=>[], write=()=>{}, scrollTo=()=>visited.push("top");
+const requestAnimationFrame=fn=>frames.push(fn);
+const frame=()=>{while(frames.length) frames.shift()();};
+function renderState(){placeRouteFocus();}
+const controls={};
+for (const id of ["session-start","session-acceptance","session-verify","session-stop"]) {
+  const inside=id!=="session-acceptance";
+  controls[id]={disabled:true,closest:sel=>sel==="details" && inside?manual:null,
+    getClientRects:()=>inside&&!manual.open?[]:[1],focus:()=>visited.push(id),
+    scrollIntoView:opts=>{if(opts.block!=="center")throw Error("control not centered");}};
+}
+const $=id=>controls[id];
+"""
+        scenario = """
+view();frame();
+if(visited.length || manual.open)throw Error("moved before authenticated platform state");
+healthy=true;state.platform="Darwin";renderState();frame();
+if(visited.length)throw Error("focused a disabled button during initial preview");
+controls["session-acceptance"].disabled=false;renderState();frame();renderState();frame();
+if(visited.join()!=="session-acceptance" || manual.open)throw Error("initial focus was missing or repeated");
+events.pointerdown();let prevented=false;
+events.click({button:0,target:{closest:()=>({hash:location.hash})},preventDefault(){prevented=true;}});
+frame(); if(!prevented || visited.length!==2)throw Error("same-route link did not reposition");
+view();events.wheel();frame();renderState();frame();
+if(visited.length!==2)throw Error("focus stole the user's scroll");
+state.platform="Windows";controls["session-start"].disabled=false;view();frame();
+if(!manual.open || visited[2]!=="session-start")throw Error("Windows manual control still hidden");
+location.hash="#page=overview";routeEvents.hashchange();renderState();frame();
+if(visited.join()!=="session-acceptance,session-acceptance,session-start,top")throw Error("overview did not stay at the top");
+"""
+        subprocess.run([node, "-"], input=fixture + navigation + scenario, text=True,
+                       capture_output=True, timeout=5, check=True)
+
     def test_capture_shutdown_and_native_dns_render_independently(self):
         import shutil
         import subprocess
@@ -657,10 +883,17 @@ if(actionAllowed("acceptance")) throw Error("missing plan");
                                         ("current", {**complete, "checks": {"verify": {"status": "pass",
                                                      "attempts": [{"status": "fail"}, {"status": "pass"}]},
                                                      "stop": {"status": "pass"}}}))]
+        states.append({"assessment_scope":"pending","assessment":None,"version":"test-current",
+                       "job":{"action":"acceptance","status":"running"},
+                       "acceptance_progress":{"version":"test-current","workflow":"one_click","kind":"macos_desktop_progress",
+                                              "waiting_for_exit":True,"checks":{"verify":{"status":"fail",
+                                                  "attempts":[{"cause":"native_dns_unconfirmed"}]}}}})
         output = subprocess.run([node, "-"], input="const display=v=>v||'尚无观测';\n" + js +
                                 "console.log(JSON.stringify(" + json.dumps(states) + ".map(desktopRun)))",
                                 capture_output=True, text=True, timeout=5, check=True).stdout
-        failed, history, pending, passed, stale, incomplete, retried = json.loads(output)
+        failed, history, pending, passed, stale, incomplete, retried, live = json.loads(output)
+        self.assertEqual(live["condition"],"FAIL · 系统 DNS 路径未确认")
+        self.assertEqual(live["verdict"],"等待 Claude 退出后自动恢复")
         self.assertEqual(failed["label"], "本轮报告")
         self.assertIn("建立项目 TUN 前", failed["verdict"])
         self.assertEqual(failed["first"], "管理员核验 · 等待代理 CONNECT 应答 · 等待超时")
@@ -739,6 +972,7 @@ class NodeSetupTests(unittest.TestCase):
         self.second = {"type":"socks", "server":"two.lan", "server_port":1080}
         self.mock(runner, "ROOT", self.root)
         self.mock(runner.platform, "system", return_value="Darwin")
+        self.mock(runner.runtime, "win_connection_overview", return_value={"state":"unconfirmed", "message":"连接待确认", "can_preflight":False})
         self.binary = self.mock(runner.runtime, "find_sing_box", return_value=self.exe)
         self.discover = self.mock(runner.runtime, "discover_nodes", return_value=(
             [("来源 A", self.first), ("来源 B", self.second)], []))
@@ -793,6 +1027,23 @@ class NodeSetupTests(unittest.TestCase):
         self.probe.assert_not_called()
         self.assertFalse(self.path.exists())
         self.assertIn("隔离未启动", self.output.getvalue())
+
+    def test_windows_only_vpn_shows_actionable_failure_without_start_or_configuration_write(self):
+        self.discover.return_value = ([], ["发现 5 个 .ovpn 文件"])
+        with patch.object(self.runner.platform, "system", return_value="Windows"), \
+                patch.object(self.runner.runtime, "win_connection_overview", return_value={"message": "本机 VPN 已读取"}), \
+                patch.object(self.runner, "input", create=True), \
+                patch.object(self.runner, "page_start_check") as check, \
+                patch.object(self.runner, "windows_run") as start:
+            self.assertEqual(self.runner.page_task("start"), 1)
+        final = self.output.getvalue().splitlines()[-1]
+        self.assertTrue(final.startswith("FAIL — Windows 隔离未启动"))
+        self.assertIn(".ovpn", final)
+        self.assertIn("自动读取或导入节点", final)
+        self.probe.assert_not_called()
+        start.assert_not_called()
+        check.assert_not_called()
+        self.assertFalse(self.path.exists())
 
     def test_launcher_tests_sole_candidate_and_only_asks_to_save(self):
         self.discover.return_value = ([("本地连接", self.first)], [])

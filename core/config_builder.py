@@ -446,6 +446,81 @@ def build_vpn(node, mode, port, secret, tun_name, resolvers, plan):
     return config
 
 
+# Four routes per family outrank an existing VPN's /0 or two /1 routes
+# irrespective of metrics. More specific connected networks and the VPN's
+# physical /32 transport exception remain under Windows routing control.
+WINDOWS_VPN_ROUTES = tuple(
+    str(prefix) for family in ("0.0.0.0/0", "::/0")
+    for prefix in ipaddress.ip_network(family).subnets(new_prefix=2)
+)
+_RFC1918 = tuple(map(ipaddress.IPv4Network, ("10.0.0.0/8", "172.16.0.0/12", "192.168.0.0/16")))
+
+
+def build_windows_vpn(mode, port, secret, tun_name, vpn):
+    """Build from an admitted Windows adapter snapshot; no proxy credentials."""
+    if (mode not in (NORMAL, TEST) or type(port) is not int or not 1 <= port <= 65535
+            or not isinstance(secret, str) or not secret):
+        raise ValueError("无效模式或控制端参数")
+    if (not all(isinstance(name, str) and name and name.strip() == name and name.isprintable()
+                for name in (tun_name, vpn.name)) or tun_name.casefold() == vpn.name.casefold()):
+        raise ValueError("项目 TUN 与已连接 VPN 必须为不同接口")
+    source = ipaddress.IPv4Address(vpn.address)
+    if not (any(source in net for net in _RFC1918) or source in ipaddress.IPv4Network("100.64.0.0/10")
+            or (source.is_global and not source.is_multicast and not source.is_reserved)):
+        raise ValueError("原 VPN 缺少有效 IPv4 单播源地址")
+    addresses = [ipaddress.ip_interface(v) for v in vpn.tun_addresses]
+    if (len(addresses) != 2 or [a.version for a in addresses] != [4, 6]
+            or addresses[0].network.prefixlen != 30 or addresses[1].network.prefixlen != 126
+            or not any(addresses[0].network.subnet_of(net) for net in _RFC1918)
+            or not addresses[1].network.subnet_of(ipaddress.IPv6Network("fc00::/7"))
+            or any(a.ip != a.network.network_address + 1 for a in addresses)
+            or source in addresses[0].network):
+        raise ValueError("项目 TUN 需要独立的私有 IPv4 /30 与 IPv6 ULA /126 地址")
+    resolvers = tuple(dict.fromkeys(vpn.resolvers))
+    dns_hosts = dns_host_routes(resolvers, vpn.tun_addresses)[4:]
+    if (len(resolvers) != len(dns_hosts) or any("%" in r for r in resolvers)
+            or set(resolvers).intersection((str(source), *vpn.outer_addresses))
+            or DOH_IP in vpn.outer_addresses):
+        raise ValueError("现有 DNS 或加密 DNS 上游与原 VPN 的接口、外层传输或项目 TUN 冲突")
+
+    app = {"process_name": ["Claude.exe"]}
+    rules = [
+        {"protocol": "dns", "action": "hijack-dns"},
+        {"port": 53, "action": "hijack-dns"},
+        {"inbound": ["isolated"], "action": "sniff"},
+        {"protocol": "dns", "action": "hijack-dns"},
+        {**app, "clash_mode": TEST, "network": "tcp", "port": 443, "action": "reject"},
+        {**app, "clash_mode": TEST, "action": "reject"},
+        {"ip_version": 6, "action": "reject"},
+        # sing/common/control deliberately skips interface binding for virtual
+        # destinations. Never send these captured packets to the dialer.
+        {"ip_cidr": ["0.0.0.0/8", "127.0.0.0/8", "224.0.0.0/4", "240.0.0.0/4"], "action": "reject"},
+        {**app, "clash_mode": NORMAL, "action": "route", "outbound": NODE},
+        {**app, "action": "reject"},
+        {"process_path_regex": [".+"], "invert": True, "action": "reject"},
+    ]
+    # Separate chain tags let the controller drain only Claude connections.
+    # Both chains use the same fixed interface/source and the numeric DoH
+    # upstream needs no independent bootstrap resolver.
+    pinned = {"type": "direct", "bind_interface": vpn.name, "inet4_bind_address": str(source)}
+    return {
+        "log": {"level": "debug", "timestamp": False},
+        "inbounds": [{"type": "tun", "tag": "isolated", "interface_name": tun_name,
+                      "address": [str(a) for a in addresses], "auto_route": True,
+                      "strict_route": True, "stack": "mixed",
+                      "route_address": [*WINDOWS_VPN_ROUTES, *dns_hosts]}],
+        "outbounds": [{"tag": NODE, **pinned}, {"tag": "vpn-default", **pinned}],
+        "dns": {"servers": [{"tag": "vpn-dns", "type": "https", "server": DOH_IP, "detour": "vpn-default",
+                             "tls": {"enabled": True, "server_name": "cloudflare-dns.com"}}],
+                "rules": [{**app, "clash_mode": NORMAL, "action": "route", "server": "vpn-dns"},
+                          {**app, "action": "reject"}],
+                "strategy": "ipv4_only", "final": "vpn-dns", "disable_cache": True},
+        "route": {"find_process": True, "default_domain_resolver": "vpn-dns", "rules": rules, "final": "vpn-default"},
+        "experimental": {"clash_api": {"external_controller": f"127.0.0.1:{port}", "secret": secret,
+                                       "default_mode": mode}},
+    }
+
+
 # Imported configs are data from another application. Copy only settings whose
 # effects this importer understands. The selected node is checked by sing-box
 # before use; a successful parse alone does not establish reachability.

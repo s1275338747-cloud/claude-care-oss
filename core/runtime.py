@@ -355,20 +355,69 @@ def _read_vpn(name):
     return VPNIdentity(name, index, str(address), int(generation[1]))
 
 
+def _mac_ipv4_route_interface(target):
+    raw = _vpn_query("/sbin/route", "-n", "get", "-inet", target)
+    match = re.search(r"^\s*interface:\s*([\w.-]+)\s*$", raw, re.M)
+    if match and not re.search(r"\b(?:REJECT|BLACKHOLE)\b", raw):
+        return match[1]
+    return None
+
+
 def current_vpn():
     """Pin the pre-existing tunnel. Must run before installing any project TUN."""
     if platform.system() != "Darwin":
         raise RuntimeError("现有 VPN 实验模式仅支持 macOS")
     names = []
     for target in ("1.1.1.1", "9.9.9.9"):
-        raw = _vpn_query("/sbin/route", "-n", "get", "-inet", target)
-        match = re.search(r"^\s*interface:\s*(utun[0-9]+)\s*$", raw, re.M)
-        if not match or re.search(r"\b(?:REJECT|BLACKHOLE)\b", raw):
+        name = _mac_ipv4_route_interface(target)
+        if not name or not re.fullmatch(r"utun[0-9]+", name):
             raise RuntimeError("两个公网 IPv4 目标未同时选用可用的已有隧道")
-        names.append(match[1])
+        names.append(name)
     if names[0] != names[1]:
         raise RuntimeError("两个公网 IPv4 目标选择了不同的隧道")
     return _read_vpn(names[0])
+
+
+def mac_connection_overview():
+    """Describe two kernel route lookups. No packets, endpoints or credentials are needed."""
+    def result(state, message):
+        return {"state": state, "message": message}
+
+    if platform.system() != "Darwin":
+        return result("query_error", "需要 macOS 才能读取此设备的路由。")
+    names = []
+    for target in ("1.1.1.1", "208.67.222.222"):
+        try:
+            name = _mac_ipv4_route_interface(target)
+        except RuntimeError:
+            name = None
+        if name:
+            names.append(name)
+    if not names:
+        return result("query_error", "未取得两处公网 IPv4 目标的有效系统路由，当前路径未知。")
+    if len(names) == 1:
+        return result("partial", "只取得一处公网 IPv4 目标的有效系统路由，其他目标的路径待确认。")
+    tunnels = {n for n in names if re.fullmatch(r"(?:utun|tun|tap|ppp|ipsec)\d+", n)}
+    if tunnels:
+        if names[0] != names[1]:
+            return result("mixed_routes", "两处公网 IPv4 目标使用不同接口，其中包含隧道或虚拟接口。")
+        if re.fullmatch(r"utun\d+", names[0]):
+            try:
+                _read_vpn(names[0])
+            except RuntimeError:
+                pass
+            else:
+                return result("tunnel_sampled", "两处公网 IPv4 目标均选用同一活动隧道。Claude 隔离与断线保护需单独验收。")
+        return result("virtual_sampled", "两处公网 IPv4 目标均选用同一虚拟接口，其身份和运行状态尚未核实。")
+    if all(re.fullmatch(r"en\d+", n) for n in names):
+        from env_check import physical_interfaces
+        try:
+            physical = physical_interfaces()
+        except (RuntimeError, OSError, subprocess.SubprocessError):
+            physical = []
+        if set(names) <= set(physical):
+            return result("hardware_sampled", "两处公网 IPv4 目标的系统路由使用硬件网卡。应用仍可能使用本地代理。")
+    return result("unconfirmed", "已读取两处公网 IPv4 目标的系统路由，当前无法确认接口类型。")
 
 
 def require_vpn(identity):
@@ -1025,6 +1074,378 @@ def native_admin_command(action, on_line=None):
             if on_line:
                 on_line(line.rstrip("\r\n"))
         return child.wait()
+
+
+# Windows reads its active routing compartment. No VPN profile files, DNS lookups
+# or adapter changes are involved. All variable inputs are validated indices.
+_WIN_VPN_SNAPSHOT = r"""
+$env:PSModulePath = "$PSHOME\Modules"
+$ProgressPreference = 'SilentlyContinue'
+$WarningPreference = 'SilentlyContinue'
+$all = @(Get-NetAdapter -IncludeHidden | Where-Object Status -eq Up)
+$phys = @(Get-NetAdapter -Physical -ErrorAction SilentlyContinue | Where-Object Status -eq Up | ForEach-Object { [int]$_.ifIndex })
+$adapters = @(foreach ($a in $all) {
+    [pscustomobject]@{ i=[int]$a.ifIndex; n=[string]$a.Name; g=[string]$a.InterfaceGuid;
+        t=[int]$a.InterfaceType; hw=[bool]$a.HardwareInterface; physical=($a.ifIndex -in $phys);
+        vms=([string]$a.ComponentID -match '^(vms_mp|vms_vsmp|vms_pp)$' -or [string]$a.PnPDeviceID -match '^VMBUS\\') }
+})
+$ifs = @(Get-NetIPInterface -PolicyStore ActiveStore | Where-Object ConnectionState -eq Connected |
+    ForEach-Object { [pscustomobject]@{ i=[int]$_.InterfaceIndex; family=[int]$_.AddressFamily; metric=[int]$_.InterfaceMetric } })
+$ips = @(Get-NetIPAddress -PolicyStore ActiveStore | Where-Object { $_.AddressState -eq 'Preferred' -and !$_.SkipAsSource } |
+    ForEach-Object { [pscustomobject]@{ i=[int]$_.InterfaceIndex; a=[string]$_.IPAddress; p=[int]$_.PrefixLength } })
+$routes = @(Get-NetRoute -PolicyStore ActiveStore | ForEach-Object {
+    [pscustomobject]@{ i=[int]$_.InterfaceIndex; p=[string]$_.DestinationPrefix; h=[string]$_.NextHop; m=[int]$_.RouteMetric } })
+$dns = @(Get-DnsClientServerAddress | ForEach-Object {
+    [pscustomobject]@{ i=[int]$_.InterfaceIndex; family=[int]$_.AddressFamily;
+        servers=@($_.ServerAddresses | Where-Object { $_ } | ForEach-Object { [string]$_ }) } })
+# This projection reads only active RAS connection names and server addresses.
+# Third-party connections often have no RAS entry; an unknown physical /32 must then fail closed.
+$native = @(foreach ($scope in 0,1) {
+    try {
+        $connections = @(Get-VpnConnection -AllUserConnection:([bool]$scope) -ErrorAction Stop)
+        foreach ($v in $connections) {
+            if ($v.ConnectionStatus -eq 'Connected') {
+                [pscustomobject]@{ n=[string]$v.Name; remote=[string]$v.ServerAddress }
+            }
+        }
+    } catch {}
+})
+function Selected([string]$target, [int]$idx) {
+    if ($idx) { $rows = @(Find-NetRoute -RemoteIPAddress $target -InterfaceIndex $idx) }
+    else { $rows = @(Find-NetRoute -RemoteIPAddress $target) }
+    $src = @($rows | Where-Object { $_.CimClass.CimClassName -eq 'MSFT_NetIPAddress' })
+    $rt = @($rows | Where-Object { $_.CimClass.CimClassName -eq 'MSFT_NetRoute' })
+    if ($src.Count -ne 1 -or $rt.Count -ne 1 -or $src[0].InterfaceIndex -ne $rt[0].InterfaceIndex) { throw 'ambiguous best route' }
+    [pscustomobject]@{ to=$target; i=[int]$rt[0].InterfaceIndex; a=[string]$src[0].IPAddress; p=[string]$rt[0].DestinationPrefix }
+}
+$targets = @('1.1.1.1','208.67.222.222')
+$selected = @(foreach ($to in $targets) { Selected $to 0 })
+$scoped = @()
+if ([int]$env:CARE_VPN_BOUND_INDEX) {
+    $scoped = @(foreach ($to in $targets) { Selected $to ([int]$env:CARE_VPN_BOUND_INDEX) })
+}
+if ([int]$env:CARE_VPN_PROJECT_INDEX) { $selected += @(Selected '2606:4700:4700::1111' 0) }
+@{ adapters=$adapters; ifs=$ifs; ips=$ips; routes=$routes; dns=$dns; native=$native;
+    selected=$selected; scoped=$scoped } | ConvertTo-Json -Depth 5 -Compress
+"""
+
+
+@dataclass(frozen=True, repr=False)
+class WindowsVPN:
+    name: str
+    guid: str
+    index: int
+    address: str
+    physical_indices: tuple
+    outer_addresses: tuple
+    tun_addresses: tuple
+    resolvers: tuple
+    baseline_routes: tuple
+    baseline_dns: tuple
+    baseline_interfaces: tuple
+
+
+def _win_vpn_read(index=0, overlay=0, query=None):
+    if any(type(i) is not int or not 0 <= i < 2**32 for i in (index, overlay)):
+        raise ValueError("Windows 接口索引无效")
+    variables = {"CARE_VPN_BOUND_INDEX": str(index), "CARE_VPN_PROJECT_INDEX": str(overlay)}
+    try:
+        if query is not None:
+            return json.loads(query(_WIN_VPN_SNAPSHOT, variables=variables, timeout=30))
+        import ctypes
+        if platform.system() != "Windows" or not hasattr(ctypes, "windll"):
+            raise RuntimeError("需要 Windows 获取活动 VPN")
+        # Resolve the system directory independently from the caller's PATH.
+        system_dir = ctypes.create_unicode_buffer(32768)
+        length = ctypes.windll.kernel32.GetSystemDirectoryW(system_dir, len(system_dir))
+        if not 0 < length < len(system_dir):
+            raise OSError("System32")
+        exe = Path(system_dir.value) / "WindowsPowerShell" / "v1.0" / "powershell.exe"
+        preamble = "$ErrorActionPreference='Stop';[Console]::OutputEncoding=[Text.UTF8Encoding]::new($false);"
+        result = subprocess.run([str(exe), "-NoProfile", "-NonInteractive", "-Command", preamble + _WIN_VPN_SNAPSHOT],
+                                env={**os.environ, **variables}, cwd=exe.parent, capture_output=True,
+                                timeout=30, check=True, creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
+        return json.loads(result.stdout.decode("utf-8-sig"))
+    except (ValueError, OSError, subprocess.SubprocessError, RuntimeError):
+        raise RuntimeError("无法完整读取 Windows 活动网卡、源地址、路由与 DNS") from None
+
+
+def _win_vpn_address(prefixes, occupied):
+    for value in prefixes:
+        candidate = ipaddress.ip_interface(value).network
+        if not any(net.version == candidate.version and net.prefixlen > 1 and net.overlaps(candidate)
+                   for net in occupied):
+            return value
+    raise RuntimeError("项目 TUN 候选地址均与已有网络冲突")
+
+
+def _win_vpn_plan(data, expected=None, overlay=0):
+    from uuid import UUID
+    # Only explicitly local/non-unicast prefixes bypass the public-route test.
+    local4 = tuple(map(ipaddress.ip_network, ("0.0.0.0/8", "10.0.0.0/8", "100.64.0.0/10", "127.0.0.0/8",
+                      "169.254.0.0/16", "172.16.0.0/12", "192.168.0.0/16", "224.0.0.0/4", "240.0.0.0/4")))
+    local6 = tuple(map(ipaddress.ip_network, ("::/128", "::1/128", "fe80::/10", "fc00::/7", "ff00::/8")))
+    addr = ipaddress.ip_address
+    network = ipaddress.ip_network
+    try:
+        adapters = data["adapters"]
+        ordinary = data["selected"]
+        best = data["scoped"] if expected is not None else ordinary
+        v4_targets = {"1.1.1.1", "208.67.222.222"}
+        if len(best) != 2 or {v["to"] for v in best} != v4_targets:
+            raise RuntimeError("Windows 未提供两个公网目标的最佳路由")
+        owner = {(r["i"], r["a"]) for r in best}
+        if len(owner) != 1:
+            raise RuntimeError("公网两半地址的最佳网卡或源地址不一致")
+        index, source = owner.pop()
+        source_ip = addr(source)
+        if (not isinstance(source_ip, ipaddress.IPv4Address) or source_ip.is_multicast or
+                not (source_ip.is_global or any(source_ip in net for net in (local4[1], local4[2], local4[5], local4[6])))):
+            raise RuntimeError("活动 VPN 的首选 IPv4 源地址不适用")
+        active = [a for a in adapters if a["i"] == index]
+        if len(active) != 1 or index == overlay:
+            raise RuntimeError("无法唯一识别原 VPN 的网卡")
+        vpn = active[0]
+        name = vpn["n"]
+        guid = str(UUID(vpn["g"].strip("{}")))
+        if (not UUID(guid).int or not name or name.strip().casefold() == "claudecare"
+                or vpn["physical"] or vpn["hw"] or vpn["vms"] or vpn["t"] == 24):
+            raise RuntimeError("当前公网最佳路由未指向可确认的外部 VPN 虚拟网卡")
+        if sum(a["g"].strip("{}").lower() == guid or a["n"].casefold() == name.casefold() for a in adapters) != 1:
+            raise RuntimeError("VPN 网卡名称或 GUID 不唯一")
+        native = [v for v in data["native"] if v["n"].casefold() == name.casefold()]
+        # NDIS PPP, proprietary virtual interfaces (e.g. Wintun) and tunnels.
+        # An Ethernet/TAP layout also needs corroboration below, independent of its display name.
+        if vpn["t"] not in (6, 23, 53, 131) and not native:
+            raise RuntimeError("无法确认该虚拟网卡的隧道类型")
+        if expected and (name, guid, index, source) != (expected.name, expected.guid, expected.index, expected.address):
+            raise RuntimeError("已选择的 VPN 连接身份发生变化")
+        if {r["to"] for r in ordinary} != v4_targets | ({"2606:4700:4700::1111"} if overlay else set()):
+            raise RuntimeError("Windows 普通选路采样不完整")
+        if any(r["i"] != (overlay or index) for r in ordinary):
+            raise RuntimeError("公网选路不再使用本轮预期网卡")
+        for r in [*best, *ordinary]:
+            if addr(r["to"]) not in network(r["p"]):
+                raise RuntimeError("系统返回的最佳路由与目标不符")
+        if overlay:
+            projects = [a for a in adapters if a["i"] == overlay and a["n"].casefold() == "claudecare"]
+            if len(projects) != 1 or projects[0]["physical"] or projects[0]["hw"]:
+                raise RuntimeError("未确认当前项目 TUN 的身份")
+        elif any(a["n"].casefold() == "claudecare" for a in adapters):
+            raise RuntimeError("已检测到项目 TUN，请先完成现有会话的恢复")
+        guids = {a["i"]: str(UUID(a["g"].strip("{}"))) for a in adapters}
+        ifs = tuple(sorted((r["i"], r["family"], r["metric"], guids.get(r["i"], "")) for r in data["ifs"]
+                           if r["i"] != overlay))
+        metrics = {i: metric for i, family, metric, _ in ifs if family == 2}  # Windows AF_INET.
+        connected_v4 = set(metrics)
+        physical = tuple(sorted(a["i"] for a in adapters if a["physical"] and a["hw"] and a["i"] in connected_v4))
+        ips = [(r["i"], addr(r["a"].split("%")[0]), r["p"]) for r in data["ips"] if r["i"] != overlay]
+        if (index not in connected_v4 or not physical or
+            {i for i, ip, _ in ips if ip == source_ip} != {index}):
+            raise RuntimeError("无法核实 VPN 首选地址及活动物理出口")
+        all_routes = [(r["i"], network(r["p"]), str(addr(r["h"].split("%")[0])), r["m"]) for r in data["routes"]]
+        installed_prefixes = {(i, str(net)) for i, net, _, _ in all_routes}
+        if any((r["i"], str(network(r["p"]))) not in installed_prefixes for r in [*best, *ordinary]):
+            raise RuntimeError("Windows 最佳路由与活动路由表不一致")
+        routes = [(i, net, hop, metric) for i, net, hop, metric in all_routes if i != overlay]
+        gateways = {(i, hop) for i, net, hop, _ in routes if i in physical and net.version == 4
+                    and net.prefixlen == 0 and hop != "0.0.0.0"}
+        if not gateways:
+            raise RuntimeError("未找到活动物理网卡的 IPv4 网关")
+        broad = {str(net) for i, net, _, _ in routes if i == index and net.version == 4 and net.prefixlen <= 1}
+        halves = {"0.0.0.0/1", "128.0.0.0/1"}
+        if "0.0.0.0/0" not in broad and not halves <= broad:
+            raise RuntimeError("只支持可核实的全隧道 IPv4 路由")
+        for target in v4_targets:
+            broad_paths = [(-net.prefixlen, m + metrics[i], i) for i, net, _, m in routes
+                           if i in metrics and net.version == 4 and net.prefixlen <= 1 and addr(target) in net]
+            best_order = min((length, metric) for length, metric, _ in broad_paths)
+            if {i for length, metric, i in broad_paths if (length, metric) == best_order} != {index}:
+                raise RuntimeError("原 VPN 与其他网卡的路由优先级无法唯一确定")
+        if vpn["t"] == 6 and not native:
+            raise RuntimeError("以太型虚拟网卡缺少可核实的活动 VPN 归属")
+        if any(i not in (*physical, index) and net.version == 4 and net.prefixlen <= 1 for i, net, _, _ in routes):
+            raise RuntimeError("存在另一条虚拟默认路由，VPN 归属不唯一")
+        allowed_outer = set()
+        for v in native:
+            try:
+                outer = addr(v["remote"])
+            except ValueError:
+                continue
+            if outer.version == 4 and outer.is_global and not outer.is_multicast:
+                allowed_outer.add(str(outer))
+        exceptions = set()
+        for i, net, hop, _ in routes:
+            if net.prefixlen <= 1 or any(net.subnet_of(n) for n in (local4 if net.version == 4 else local6)):
+                continue
+            if (net.prefixlen == net.max_prefixlen and
+                    any(i == j and net.network_address == ip for j, ip, _ in ips)):
+                continue
+            if ((i, hop) in gateways and net.version == 4 and net.prefixlen == 32
+                    and allowed_outer == {str(net.network_address)} and str(net.network_address) not in exceptions):
+                exceptions.add(str(net.network_address))
+                continue
+            raise RuntimeError("存在可能优先于项目 TUN 的公网路由，无法证实全部物理出口例外")
+        stable_routes = tuple(sorted((i, str(net), h, m) for i, net, h, m in routes))
+        dns_rows = tuple(sorted((r["i"], r["family"], tuple(r["servers"])) for r in data["dns"] if r["i"] != overlay))
+        resolvers = set()
+        for i, _, servers in dns_rows:
+            if i not in (*physical, index):
+                continue
+            for server in servers:
+                ip = addr(server.split("%")[0])
+                if (ip.is_loopback or ip.is_link_local or ip.is_multicast or ip.is_unspecified
+                        or any(ip == local_ip for _, local_ip, _ in ips) or str(ip) in exceptions
+                        or any(net == network(str(ip)) for _, net, _, _ in routes)):
+                    raise RuntimeError("现有 DNS 含无法通过项目 TUN 接管的解析地址")
+                resolvers.add(str(ip))
+        if not resolvers:
+            raise RuntimeError("未确认活动网卡的系统 DNS 配置")
+        occupied = [n for _, n, _, _ in routes] + [ipaddress.ip_interface((ip, p)).network for _, ip, p in ips]
+        tun_addresses = (_win_vpn_address(("172.19.0.1/30", "10.242.203.1/30", "192.168.246.1/30"), occupied),
+                         _win_vpn_address(("fdfe:dcba:9876::1/126", "fd92:c962:bf33::1/126"), occupied))
+        if overlay:
+            installed = {str(net) for i, net, _, _ in all_routes if i == overlay}
+            project_ips = {str(ipaddress.ip_interface((addr(r["a"].split("%")[0]), r["p"])))
+                           for r in data["ips"] if r["i"] == overlay}
+            if not set(tun_addresses) <= project_ips:
+                raise RuntimeError("项目 TUN 实际源地址与预检方案不一致")
+            required = {str(n) for prefix in ("0.0.0.0/0", "::/0") for n in network(prefix).subnets(new_prefix=2)}
+            required.update(str(network(s)) for s in resolvers)
+            if not required <= installed:
+                raise RuntimeError("项目 TUN 的分段路由或 DNS 主机路由不完整")
+        return WindowsVPN(name, guid, index, source, physical, tuple(sorted(exceptions)), tun_addresses,
+                          tuple(sorted(resolvers)), stable_routes, dns_rows, ifs)
+    except (KeyError, TypeError, ValueError, AttributeError):
+        raise RuntimeError("Windows 网络快照字段不完整，无法安全复用") from None
+
+
+def win_connection_overview(*, query=None):
+    """Read-only local assessment for the workbench, with no addresses or profile names."""
+    def report(state, message):
+        return {"state": state, "message": message, "can_preflight": state == "preflight_ready"}
+
+    try:
+        data = _win_vpn_read(query=query)
+        adapters, selected, native = data["adapters"], data["selected"], data["native"]
+        if not all(isinstance(rows, list) for rows in (adapters, selected, native, data["routes"])):
+            raise ValueError("snapshot")
+        if len(selected) != 2 or {r["to"] for r in selected} != {"1.1.1.1", "208.67.222.222"}:
+            raise ValueError("incomplete route sample")
+        if any(a["n"].casefold() == "claudecare" for a in adapters):
+            return report("unconfirmed", "已检测到项目 TUN，请查看当前桌面隔离会话；原 VPN 可在停止恢复后重新识别。")
+        native_names = {v["n"].casefold() for v in native}
+        # No public addresses, adapter labels, server names, or assigned IPs are returned.
+        virtual = {a["i"] for a in adapters if not a["hw"] and not a["physical"] and not a["vms"]
+                   and a["t"] != 24 and a["n"].casefold() != "claudecare"}
+        identified = {a["i"] for a in adapters if a["i"] in virtual and
+                      (a["t"] in (23, 53, 131) or a["n"].casefold() in native_names)}
+        active_routes = {i: {r["p"] for r in data["routes"] if r["i"] == i} for i in virtual}
+        owners = {r["i"] for r in selected}
+        try:
+            _win_vpn_plan(data)
+        except RuntimeError as failure:
+            cause = str(failure)
+        else:
+            return report("preflight_ready", "已识别可预检的活动 IPv4 全隧道。尚需验证绑定 HTTPS 出口，桌面隔离状态请查看会话。")
+        if len(owners) == 1 and owners <= virtual:
+            prefixes = active_routes[next(iter(owners))]
+            if "0.0.0.0/0" in prefixes or {"0.0.0.0/1", "128.0.0.0/1"} <= prefixes:
+                return report("full_unverified", "已识别影响普通公网选路的全隧道虚拟连接；严格接管条件尚未满足。" + cause)
+        for i in identified:
+            ips = {str(ipaddress.ip_interface((r["a"].split("%")[0], r["p"])).network)
+                   for r in data["ips"] if r["i"] == i}
+            nets = [ipaddress.ip_network(v) for v in active_routes[i] - ips]
+            # Only a routed remote network proves split use. Every up adapter has
+            # local host, link-local, and multicast routes even when it carries no VPN traffic.
+            if any(net.version == 4 and 0 < net.prefixlen < 32 and not net.is_multicast
+                   and not net.is_link_local and not net.is_loopback for net in nets):
+                return report("split", "已观察到虚拟接口上的部分 IPv4 路由，无法确认唯一的全隧道。可独立预览或优化 Claude 本地配置。")
+        if virtual or native:
+            return report("unconfirmed", "已观察到虚拟连接线索，当前路由不足以确认可复用的全隧道。可独立预览或优化 Claude 本地配置。")
+        return report("no_interface", "本次未观察到可归属的活动 VPN 虚拟接口。使用系统代理的客户端可能没有单独的网卡。")
+    except (RuntimeError, OSError, TypeError, ValueError, KeyError, AttributeError):
+        return report("query_error", "Windows 活动网卡或最佳路由信息读取不完整，本次连接类型未知。")
+
+
+def win_vpn_discover(*, query=None):
+    return _win_vpn_plan(_win_vpn_read(query=query))
+
+
+def win_vpn_revalidate(vpn, *, overlay_index=None, query=None):
+    if overlay_index is not None and (type(overlay_index) is not int or overlay_index <= 0):
+        raise RuntimeError("项目 TUN 身份无效")
+    plan = _win_vpn_plan(_win_vpn_read(vpn.index, overlay_index or 0, query), vpn, overlay_index or 0)
+    if plan != vpn:
+        raise RuntimeError("原 VPN、物理网卡、路由或 DNS 已变化，需要重新预检")
+    return plan
+
+
+def _win_trace(vpn):
+    # Microsoft IP_UNICAST_IF takes a network-byte-order DWORD, including on ARM64.
+    import struct
+    deadline = time.monotonic() + 9
+    def limit(sock):
+        left = deadline - time.monotonic()
+        if left <= 0:
+            raise TimeoutError()
+        sock.settimeout(left)
+    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as raw:
+        if vpn:
+            option = getattr(socket, "IP_UNICAST_IF", 31)
+            raw.setsockopt(socket.IPPROTO_IP, option, struct.pack("!I", vpn.index))
+            raw.bind((vpn.address, 0))
+            if raw.getsockopt(socket.IPPROTO_IP, option, 4) != struct.pack("!I", vpn.index):
+                raise RuntimeError("未确认 Windows IPv4 套接字已绑定 VPN 接口")
+        limit(raw)
+        raw.connect(("1.1.1.1", 443))
+        local = raw.getsockname()[0]
+        if vpn and local != vpn.address:
+            raise RuntimeError("绑定探针的实际源地址变化")
+        with ssl.create_default_context().wrap_socket(raw, server_hostname="one.one.one.one",
+                                                     do_handshake_on_connect=False) as secure:
+            limit(secure)
+            secure.do_handshake()
+            limit(secure)
+            secure.sendall(b"GET /cdn-cgi/trace HTTP/1.0\r\nHost: one.one.one.one\r\nConnection: close\r\n\r\n")
+            response = bytearray()
+            while len(response) < 16384:
+                limit(secure)
+                chunk = secure.recv(4096)
+                if not chunk:
+                    break
+                response.extend(chunk)
+            else:
+                raise ValueError("response size")
+            head, body = bytes(response).split(b"\r\n\r\n", 1)
+            lines = head.split(b"\r\n")
+            if not re.fullmatch(rb"HTTP/1\.[01] 200(?: [^\r\n]*)?", lines[0]):
+                raise ValueError("trace status")
+            sizes = [h.partition(b":")[2].strip() for h in lines[1:] if h.lower().startswith(b"content-length:")]
+            if ((sizes and sizes != [str(len(body)).encode("ascii")])
+                    or any(h.lower().startswith(b"transfer-encoding:") for h in lines[1:])):
+                raise ValueError("incomplete HTTP/1.0 response")
+            rows = [row[3:] for row in body.splitlines() if row.startswith(b"ip=")]
+            if len(rows) != 1:
+                raise ValueError("trace response")
+            ip = ipaddress.IPv4Address(rows[0].decode("ascii"))
+            if not ip.is_global or ip.is_multicast:
+                raise ValueError("non-public result")
+            return str(ip), local
+
+
+def win_vpn_verify_egress(vpn, *, overlay_index=None, query=None):
+    try:
+        win_vpn_revalidate(vpn, overlay_index=overlay_index, query=query)
+        bound, _ = _win_trace(vpn)
+        ordinary, local = _win_trace(None)
+        expected_source = str(ipaddress.ip_interface(vpn.tun_addresses[0]).ip) if overlay_index else vpn.address
+        if bound != ordinary or local != expected_source:
+            raise RuntimeError("Windows 原 VPN 的绑定 HTTPS 与普通 IPv4 出口或源路径不一致")
+        win_vpn_revalidate(vpn, overlay_index=overlay_index, query=query)
+    except (ValueError, OSError, ssl.SSLError):
+        raise RuntimeError("Windows VPN 绑定或普通 HTTPS 探针未通过，已停止") from None
+    return True
 
 
 def _ui_main(args):
