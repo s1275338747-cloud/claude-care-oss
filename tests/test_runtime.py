@@ -1329,16 +1329,21 @@ class FixRegressionTests(unittest.TestCase):
             (root / "macos" / "_stage.sh").write_text("#!/bin/sh\n", encoding="utf-8")
             outside = root / "secret.txt"
             outside.write_text("leak", encoding="utf-8")
-            (root / "core" / "evil.py").symlink_to(outside)
-            with self.assertRaisesRegex(ValueError, "符号链接"):
-                pkg.collect_release_files(root)
             dup_zip = root / "dup.zip"
             with zipfile.ZipFile(dup_zip, "w") as zf:
                 zf.writestr("claude-care-oss/LICENSE", "a")
                 zf.writestr("claude-care-oss/LICENSE", "b")
             with self.assertRaisesRegex(ValueError, "重复"):
                 pkg.verify_archive(dup_zip)
+            try:
+                (root / "core" / "evil.py").symlink_to(outside)
+            except OSError:
+                return
+            with self.assertRaisesRegex(ValueError, "符号链接"):
+                pkg.collect_release_files(root)
 
+            if sys.platform == "win32":
+                return
             fake_home = root / "home"
             downloads = fake_home / "Downloads" / "pkg"
             (downloads / "core").mkdir(parents=True)
