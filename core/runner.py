@@ -40,7 +40,7 @@ import config_builder as cfg
 import env_check as env
 
 ROOT = CORE.parent
-VERSION = "1.0.1-rc4.7"
+VERSION = "1.0.1-rc4.8"
 STATE = Path("/var/run/claude-care-oss")
 CONTROL = STATE / "control.sock"
 

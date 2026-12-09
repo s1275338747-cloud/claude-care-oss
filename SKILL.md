@@ -2,7 +2,7 @@
 name: claude-care-oss
 description: Claude Desktop 本地网络隔离、环境体检、配置修复回滚与 10 秒断线防泄漏验收工具（基于 Python 3.9+ 标准库与外部 sing-box）。适用于审计、调试、优化或引导用户执行本机桌面隔离与验证；不用于自动修改当前代理/系统网络或宣称未实测平台通过。
 metadata:
-  version: "1.0.1-rc4.7"
+  version: "1.0.1-rc4.8"
 ---
 
 # Claude Care OSS

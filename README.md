@@ -2,7 +2,7 @@
 
 Claude Care OSS 是 Claude Desktop 的本地网络诊断与隔离工具。图形工作台可以检查出口与 DNS、预览和回滚配置优化，并通过真实 Claude 请求验证断线保护。Python 3.9+ 标准库负责诊断和进程管理，独立安装的 sing-box 负责 TUN 和网络分流。
 
-## macOS 与 Windows 本机读取与优化（1.0.1-rc4.7 测试版）
+## macOS 与 Windows 本机读取与优化（1.0.1-rc4.8 测试版）
 
 保持自己的 VPN 或代理客户端在线，解压本测试版。Mac 双击 `macos/0-体检与一键优化.command`（若位于「下载 / 文稿 / 桌面」目录，会自动同步纯净副本到 `~/Library/Application Support/ClaudeCareOSS/<版本>` 以避开 macOS 隐私目录拦截），Windows 双击 `windows/0-check-and-optimize.bat`。左侧导航精简为 5 个无重合页面（`运行总览`、`网络与检测`、`配置与隔离`、`历史报告`、`系统设置`）。「运行总览」会自动读取本机配置。Mac 上如无配置要改，直接点「一键检测并优化」（发现配置冲突时显示为「一键检测并修复优化」）。工作台自动完成配置校验、公网/DNS 与 VPN 体检、一次授权启动、10 秒断线防泄漏验证与自动恢复，并展示阶段进度及最终结果。
 
@@ -14,12 +14,12 @@ Mac 上若 Claude 已打开，请先保存并按 ⌘Q 退出，工作台会继�
 
 工作台分别显示连接识别、配置优化、隔离会话和断线验收结果。Windows 通用版可通过已验证的代理节点启动隔离，也可复用系统自带 VPN 或第三方全隧道 VPN（如 OpenVPN / WireGuard / Mullvad 等；尚待 Windows 真机实机验收）。只有无法确认外层传输或分流布局的场景，页面会显示已知信息以及未验证的部分。
 
-### 下载双端通用预发布包（1.0.1-rc4.7）
+### 下载双端通用预发布包（1.0.1-rc4.8）
 
 | 选择系统 | 压缩包 | 解压后双击 |
 | --- | --- | --- |
-| **macOS 通用版**（保留脚本执行权限 + 下载目录自动落盘 + 纯 IPv4 VPN 兼容） | **[claude-care-oss-v1.0.1-rc4.7-macos.zip](https://github.com/s1275338747-cloud/claude-care-oss/releases/download/v1.0.1-rc4.7/claude-care-oss-v1.0.1-rc4.7-macos.zip)** | `macos/0-体检与一键优化.command` |
-| **Windows 通用版**（支持代理节点 + 通用全隧道 VPN 确认 + OpenVPN Connect IPv6 环回禁行兼容） | **[claude-care-oss-v1.0.1-rc4.7-windows.zip](https://github.com/s1275338747-cloud/claude-care-oss/releases/download/v1.0.1-rc4.7/claude-care-oss-v1.0.1-rc4.7-windows.zip)** | `windows/0-check-and-optimize.bat` |
+| **macOS 通用版**（保留脚本执行权限 + 下载目录自动落盘 + 双栈/纯 IPv4 VPN 兼容） | **[claude-care-oss-v1.0.1-rc4.8-macos.zip](https://github.com/s1275338747-cloud/claude-care-oss/releases/download/v1.0.1-rc4.8/claude-care-oss-v1.0.1-rc4.8-macos.zip)** | `macos/0-体检与一键优化.command` |
+| **Windows 通用版**（支持代理节点 + 通用全隧道 VPN 确认 + OpenVPN Connect IPv6 环回禁行兼容） | **[claude-care-oss-v1.0.1-rc4.8-windows.zip](https://github.com/s1275338747-cloud/claude-care-oss/releases/download/v1.0.1-rc4.8/claude-care-oss-v1.0.1-rc4.8-windows.zip)** | `windows/0-check-and-optimize.bat` |
 
 ## 下载 V1.0 源码
 

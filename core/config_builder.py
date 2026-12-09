@@ -230,7 +230,7 @@ def _layout(vpn, v4, v6):
         escapes.add(str(n.network_address))
     if not 1 <= len(escapes) <= 8:
         raise ValueError("未能确认已有 VPN 经物理口的专用主机路由")
-    if any(n.prefixlen <= 1 and "R" not in flags and "B" not in flags for n, _, flags in v6):
+    if any(n.prefixlen == 1 and "R" not in flags and "B" not in flags for n, _, flags in v6):
         raise ValueError("此实验仅支持现有 VPN 已拒绝公网 IPv6 的网络布局")
     covered = []
     for n, iface, flags in v6:
@@ -249,6 +249,8 @@ def _layout(vpn, v4, v6):
         if list(ipaddress.collapse_addresses(covered)) != [_V6_PUBLIC]:
             raise ValueError("无法验证现有公网 IPv6 拒绝路由")
     else:
+        if any(n.prefixlen == 0 and "R" not in flags and "B" not in flags for n, _, flags in v6):
+            raise ValueError("此实验仅支持现有 VPN 已拒绝或不存在公网 IPv6 路由的网络布局")
         _confirm_no_ipv6_egress()
     return physical, escapes
 
