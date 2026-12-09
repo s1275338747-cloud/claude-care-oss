@@ -40,7 +40,7 @@ import config_builder as cfg
 import env_check as env
 
 ROOT = CORE.parent
-VERSION = "1.0.1-rc4.5"
+VERSION = "1.0.1-rc4.6"
 STATE = Path("/var/run/claude-care-oss")
 CONTROL = STATE / "control.sock"
 
@@ -1400,8 +1400,19 @@ def setup_nodes(ready=False, inspect=False, offer_vpn=False, *, graphical=False)
             print(runtime.win_connection_overview()["message"])
         if not choices and platform.system() == "Windows":
             if ready and offer_vpn:
+                vpn = None
                 try:
                     vpn = runtime.win_vpn_discover()
+                except runtime.OuterRouteConfirmationRequired as pending:
+                    print("已识别活动 Windows 全隧道 VPN，物理默认网关存在以下公网 /32 例外路由：")
+                    print("  " + "、".join(pending.candidates))
+                    print("第三方 VPN（如 OpenVPN / WireGuard）通常会为连接 VPN 服务器保留此类 /32 路由，但系统无法独立证实其用途。")
+                    answer = input("请核对以上地址是否为你的 VPN 服务器 IP（输入 Y 确认复用并继续，Q 取消）：").strip().lower()
+                    if answer in ("y", "yes"):
+                        vpn = runtime.win_vpn_discover(confirmed_outer=pending.candidates)
+                    else:
+                        print("已取消复用当前 VPN，未启动桌面隔离。")
+                        return 1
                 except RuntimeError:
                     vpn = None
                 if vpn is not None:
@@ -2799,6 +2810,7 @@ def win_singleton():
 
 
 def read_win_vpn_payload(raw_line):
+    import ipaddress
     data = json.loads(raw_line)
     expected_keys = {
         "name", "guid", "index", "address", "physical_indices", "outer_addresses",
@@ -2806,7 +2818,15 @@ def read_win_vpn_payload(raw_line):
     }
     if not isinstance(data, dict) or set(data) != expected_keys:
         raise ValueError("Windows VPN 会话参数无效")
-    vpn = runtime.win_vpn_discover()
+    outer = data.get("outer_addresses")
+    if not isinstance(outer, list) or len(outer) > 8 or not all(isinstance(x, str) for x in outer):
+        raise ValueError("Windows VPN 外层地址参数无效")
+    for x in outer:
+        ip = ipaddress.ip_address(x)
+        if ip.version != 4 or not ip.is_global or ip.is_multicast:
+            raise ValueError("Windows VPN 外层地址参数无效")
+    vpn = (runtime.win_vpn_discover(confirmed_outer=tuple(outer))
+           if outer else runtime.win_vpn_discover())
     expected = json.loads(json.dumps(asdict(vpn)))
     if data != expected:
         raise RuntimeError("UAC 授权前后 Windows 活动 VPN 状态发生变化，请重新启动")
@@ -3040,36 +3060,44 @@ def page_task(action, *, session_control=None):
             raise EOFError("交互已结束")
         return line.rstrip("\r\n")
     # This is a dedicated subprocess. Only this module's menu reader changes.
+    had_input = "input" in globals()
+    prev_input = globals().get("input")
     globals()["input"] = ask
-    if action == "setup":
-        return setup_nodes()
-    if action == "vpn_check":
-        return vpn_check(save=True)
-    if action == "check":
-        path = ROOT / "nodes.json"
-        data = check(cfg.read_nodes(path if path.exists() else ROOT / "nodes.example.json"), save=True)
-        if not data["profile"].get("ip") or not data["runtime"].get("sing_box_version"):
-            raise RuntimeError("体检证据不完整；已保存采样结果")
-        return 0
-    if platform.system() == "Darwin":
-        if action == "acceptance":
-            return desktop_start(graphical=True, session_control=session_control, auto_acceptance=True)
-        if action == "start":
-            return desktop_start(graphical=True, session_control=session_control)
-        raise RuntimeError("此工作台未持有本轮启动授权，无法管理其他隔离会话")
-    if platform.system() == "Windows":
-        if action == "start":
-            selection = setup_nodes(ready=True, offer_vpn=True, graphical=True)
-            if selection == 1:
-                return 1
-            if isinstance(selection, runtime.WindowsVPN):
-                runtime.win_vpn_verify_egress(selection)
+    try:
+        if action == "setup":
+            return setup_nodes()
+        if action == "vpn_check":
+            return vpn_check(save=True)
+        if action == "check":
+            path = ROOT / "nodes.json"
+            data = check(cfg.read_nodes(path if path.exists() else ROOT / "nodes.example.json"), save=True)
+            if not data["profile"].get("ip") or not data["runtime"].get("sing_box_version"):
+                raise RuntimeError("体检证据不完整；已保存采样结果")
+            return 0
+        if platform.system() == "Darwin":
+            if action == "acceptance":
+                return desktop_start(graphical=True, session_control=session_control, auto_acceptance=True)
+            if action == "start":
+                return desktop_start(graphical=True, session_control=session_control)
+            raise RuntimeError("此工作台未持有本轮启动授权，无法管理其他隔离会话")
+        if platform.system() == "Windows":
+            if action == "start":
+                selection = setup_nodes(ready=True, offer_vpn=True, graphical=True)
+                if selection == 1:
+                    return 1
+                if isinstance(selection, runtime.WindowsVPN):
+                    runtime.win_vpn_verify_egress(selection)
+                    page_start_check()
+                    return windows_run("start", vpn=selection)
                 page_start_check()
-                return windows_run("start", vpn=selection)
-            page_start_check()
-            return windows_run("start", cfg.read_nodes(ROOT / "nodes.json"))
-        return windows_run(action)
-    raise RuntimeError("此平台仅支持体检")
+                return windows_run("start", cfg.read_nodes(ROOT / "nodes.json"))
+            return windows_run(action)
+        raise RuntimeError("此平台仅支持体检")
+    finally:
+        if had_input:
+            globals()["input"] = prev_input
+        else:
+            globals().pop("input", None)
 
 
 class DashboardState:
@@ -4446,7 +4474,7 @@ function renderState() {
     windows?(connection?.can_preflight && connection?.proxy_candidates===0?"已检测到可复用的 Windows 活动 VPN。请在下方手动启动隔离、执行 10 秒断线验收并恢复原网络。":"Windows 桌面隔离支持复用全隧道 VPN 或验证代理连接，请在下方手动启动、验收与恢复。"):"本机可使用环境体检。桌面隔离支持 macOS 和 Windows。"));
   let hint=otherControl?(mac?"请使用启动本轮隔离的工作台。":"验收前先在 Claude 加载在线内容，停止前请完全退出 Claude。"):session.active?(windows?"上次启动已通过隔离进程认证，可点「10 秒断线验收」核对实际保护。":"手动隔离已就绪，可在下方继续验收或恢复。"):mac?"Claude 已打开时，请先保存工作并退出；验收期间请保持测试窗口空闲。":"保存工作并从系统托盘完全退出 Claude，然后点「启动桌面隔离」并按 UAC 提示授权。工作台会重新打开 Claude。";
   if (!mac && !windows) hint="";
-  if (windows && connection?.proxy_candidates===0 && !connection?.can_preflight && !session.active && !otherControl) hint="本轮没有可供 Windows 隔离验证的代理。可以展开「手动隔离与连接设置」检测或导入连接。";
+  if (windows && connection?.proxy_candidates===0 && !connection?.can_preflight && !session.active && !otherControl) hint=connection?.state==="full_unverified"?"已检测到第三方全隧道 VPN（物理网卡含待确认的服务器 /32 例外路由）。请先退出 Claude，再点「启动桌面隔离」核对并确认 VPN 服务器 IP 后复用，或展开导入代理节点。":"本轮没有可供 Windows 隔离验证的代理。可以展开「手动隔离与连接设置」检测或导入连接。";
   if (windows && connection?.proxy_candidates===0 && connection?.can_preflight && !session.active && !otherControl) hint="已识别可复用的活动 VPN。请保存并从系统托盘完全退出 Claude，再点「启动桌面隔离」并按 UAC 提示授权。";
   if (!planReady && !otherControl && !session.active) hint=job.status==="error"?"请在下方「配置详情与备份」重新读取配置。":"";
   if (planReady && (mac||windows) && !deps.sing_box && !session.active) hint="桌面隔离需要 sing-box。"+(deps.install||"请先安装后重新打开工作台。");

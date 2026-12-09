@@ -1085,9 +1085,11 @@ $WarningPreference = 'SilentlyContinue'
 $all = @(Get-NetAdapter -IncludeHidden | Where-Object Status -eq Up)
 $phys = @(Get-NetAdapter -Physical -ErrorAction SilentlyContinue | Where-Object Status -eq Up | ForEach-Object { [int]$_.ifIndex })
 $adapters = @(foreach ($a in $all) {
+    $vms = ([string]$a.ComponentID -match '^(vms_mp|vms_vsmp|vms_pp)$' -or [string]$a.PnPDeviceID -match '^VMBUS\\')
+    $tun_drv = ((-not [bool]$a.HardwareInterface) -and ($a.ifIndex -notin $phys) -and (-not $vms) -and (([string]$a.InterfaceDescription + ' ' + [string]$a.DriverDescription + ' ' + [string]$a.PnPDeviceID) -match 'tap|tun|wintun|wireguard|openvpn|ovpn|vpn|tailscale|zerotier|mullvad|proton|nord|surfshark|anyconnect|forti|sing-box|clash|mihomo'))
     [pscustomobject]@{ i=[int]$a.ifIndex; n=[string]$a.Name; g=[string]$a.InterfaceGuid;
         t=[int]$a.InterfaceType; hw=[bool]$a.HardwareInterface; physical=($a.ifIndex -in $phys);
-        vms=([string]$a.ComponentID -match '^(vms_mp|vms_vsmp|vms_pp)$' -or [string]$a.PnPDeviceID -match '^VMBUS\\') }
+        vms=$vms; tun_drv=[bool]$tun_drv }
 })
 $ifs = @(Get-NetIPInterface -PolicyStore ActiveStore | Where-Object ConnectionState -eq Connected |
     ForEach-Object { [pscustomobject]@{ i=[int]$_.InterfaceIndex; family=[int]$_.AddressFamily; metric=[int]$_.InterfaceMetric } })
@@ -1125,8 +1127,25 @@ if ([int]$env:CARE_VPN_BOUND_INDEX) {
     $scoped = @(foreach ($to in $targets) { Selected $to ([int]$env:CARE_VPN_BOUND_INDEX) })
 }
 if ([int]$env:CARE_VPN_PROJECT_INDEX) { $selected += @(Selected '2606:4700:4700::1111' 0) }
+$tcp_peers = @()
+try {
+    $phys_ips = @($ips | Where-Object { $_.i -in $phys } | ForEach-Object { $_.a })
+    $host_routes = @($routes | Where-Object { $_.i -in $phys -and $_.p -match '/32$' } | ForEach-Object { ($_.p -split '/')[0] })
+    if ($phys_ips.Count -and $host_routes.Count) {
+        $procs = @{}
+        foreach ($pr in @(Get-Process -ErrorAction SilentlyContinue)) { $procs[[int]$pr.Id] = [string]$pr.ProcessName }
+        foreach ($c in @(Get-NetTCPConnection -State Established -ErrorAction SilentlyContinue)) {
+            if (($c.RemoteAddress -in $host_routes) -and ($c.LocalAddress -in $phys_ips)) {
+                $pn = $procs[[int]$c.OwningProcess]
+                if ($pn -and ($pn -notmatch '^(?i)(claude|chrome|msedge|firefox|brave|opera|vivaldi|arc|iexplore)$')) {
+                    $tcp_peers += [pscustomobject]@{ ip=[string]$c.RemoteAddress; proc=$pn }
+                }
+            }
+        }
+    }
+} catch {}
 @{ adapters=$adapters; ifs=$ifs; ips=$ips; routes=$routes; dns=$dns; native=$native;
-    selected=$selected; scoped=$scoped } | ConvertTo-Json -Depth 5 -Compress
+    tcp_peers=$tcp_peers; selected=$selected; scoped=$scoped } | ConvertTo-Json -Depth 5 -Compress
 """
 
 
@@ -1179,7 +1198,15 @@ def _win_vpn_address(prefixes, occupied):
     raise RuntimeError("项目 TUN 候选地址均与已有网络冲突")
 
 
-def _win_vpn_plan(data, expected=None, overlay=0):
+class OuterRouteConfirmationRequired(RuntimeError):
+    """Raised when a Windows full-tunnel VPN only lacks outer /32 server confirmation."""
+
+    def __init__(self, candidates, message):
+        super().__init__(message)
+        self.candidates = tuple(candidates)
+
+
+def _win_vpn_plan(data, expected=None, overlay=0, *, confirmed_outer=()):
     from uuid import UUID
     # Only explicitly local/non-unicast prefixes bypass the public-route test.
     local4 = tuple(map(ipaddress.ip_network, ("0.0.0.0/8", "10.0.0.0/8", "100.64.0.0/10", "127.0.0.0/8",
@@ -1214,9 +1241,10 @@ def _win_vpn_plan(data, expected=None, overlay=0):
         if sum(a["g"].strip("{}").lower() == guid or a["n"].casefold() == name.casefold() for a in adapters) != 1:
             raise RuntimeError("VPN 网卡名称或 GUID 不唯一")
         native = [v for v in data["native"] if v["n"].casefold() == name.casefold()]
+        corroborated = bool(native) or bool(vpn.get("tun_drv"))
         # NDIS PPP, proprietary virtual interfaces (e.g. Wintun) and tunnels.
         # An Ethernet/TAP layout also needs corroboration below, independent of its display name.
-        if vpn["t"] not in (6, 23, 53, 131) and not native:
+        if vpn["t"] not in (6, 23, 53, 131) and not corroborated:
             raise RuntimeError("无法确认该虚拟网卡的隧道类型")
         if expected and (name, guid, index, source) != (expected.name, expected.guid, expected.index, expected.address):
             raise RuntimeError("已选择的 VPN 连接身份发生变化")
@@ -1262,7 +1290,7 @@ def _win_vpn_plan(data, expected=None, overlay=0):
             best_order = min((length, metric) for length, metric, _ in broad_paths)
             if {i for length, metric, i in broad_paths if (length, metric) == best_order} != {index}:
                 raise RuntimeError("原 VPN 与其他网卡的路由优先级无法唯一确定")
-        if vpn["t"] == 6 and not native:
+        if vpn["t"] == 6 and not corroborated:
             raise RuntimeError("以太型虚拟网卡缺少可核实的活动 VPN 归属")
         if any(i not in (*physical, index) and net.version == 4 and net.prefixlen <= 1 for i, net, _, _ in routes):
             raise RuntimeError("存在另一条虚拟默认路由，VPN 归属不唯一")
@@ -1274,17 +1302,51 @@ def _win_vpn_plan(data, expected=None, overlay=0):
                 continue
             if outer.version == 4 and outer.is_global and not outer.is_multicast:
                 allowed_outer.add(str(outer))
+        for peer in data.get("tcp_peers") or ():
+            try:
+                outer = addr(peer.get("ip", ""))
+            except ValueError:
+                continue
+            proc_name = str(peer.get("proc") or "")
+            if (outer.version == 4 and outer.is_global and not outer.is_multicast and proc_name
+                    and not re.fullmatch(r"(?i)(claude|chrome|msedge|firefox|brave|opera|vivaldi|arc|iexplore)(?:\.exe)?", proc_name)):
+                allowed_outer.add(str(outer))
+        explicit_outer = set()
+        for raw_ip in (confirmed_outer or ()):
+            outer = addr(raw_ip)
+            if outer.version != 4 or not outer.is_global or outer.is_multicast or str(outer) in v4_targets:
+                raise RuntimeError("指定的 VPN 外层服务器地址无效")
+            explicit_outer.add(str(outer))
+        if expected is not None:
+            explicit_outer.update(expected.outer_addresses)
+        allowed_outer.update(explicit_outer)
         exceptions = set()
+        pending_outer = set()
+        non_host_violation = False
         for i, net, hop, _ in routes:
             if net.prefixlen <= 1 or any(net.subnet_of(n) for n in (local4 if net.version == 4 else local6)):
                 continue
             if (net.prefixlen == net.max_prefixlen and
                     any(i == j and net.network_address == ip for j, ip, _ in ips)):
                 continue
-            if ((i, hop) in gateways and net.version == 4 and net.prefixlen == 32
-                    and allowed_outer == {str(net.network_address)} and str(net.network_address) not in exceptions):
-                exceptions.add(str(net.network_address))
-                continue
+            host_ip = str(net.network_address)
+            if (i, hop) in gateways and net.version == 4 and net.prefixlen == 32:
+                if host_ip in allowed_outer and host_ip not in exceptions:
+                    exceptions.add(host_ip)
+                    continue
+                if host_ip not in allowed_outer and host_ip not in v4_targets:
+                    pending_outer.add(host_ip)
+                    continue
+            non_host_violation = True
+            break
+        if non_host_violation:
+            raise RuntimeError("存在可能优先于项目 TUN 的公网路由，无法证实全部物理出口例外")
+        if pending_outer:
+            if len(pending_outer) <= 8 and expected is None:
+                raise OuterRouteConfirmationRequired(
+                    sorted(pending_outer),
+                    "存在可能优先于项目 TUN 的公网路由，无法证实全部物理出口例外",
+                )
             raise RuntimeError("存在可能优先于项目 TUN 的公网路由，无法证实全部物理出口例外")
         stable_routes = tuple(sorted((i, str(net), h, m) for i, net, h, m in routes))
         dns_rows = tuple(sorted((r["i"], r["family"], tuple(r["servers"])) for r in data["dns"] if r["i"] != overlay))
@@ -1345,12 +1407,20 @@ def win_connection_overview(*, query=None):
         try:
             _win_vpn_plan(data)
         except RuntimeError as failure:
+            failure_exc = failure
             cause = str(failure)
         else:
             return report("preflight_ready", "已识别可预检的活动 IPv4 全隧道。尚需验证绑定 HTTPS 出口，桌面隔离状态请查看会话。")
         if len(owners) == 1 and owners <= virtual:
             prefixes = active_routes[next(iter(owners))]
             if "0.0.0.0/0" in prefixes or {"0.0.0.0/1", "128.0.0.0/1"} <= prefixes:
+                if isinstance(failure_exc, OuterRouteConfirmationRequired):
+                    return report(
+                        "full_unverified",
+                        "已识别通用第三方全隧道 VPN；物理网卡保留 "
+                        + str(len(failure_exc.candidates))
+                        + " 条公网 /32 服务器例外路由，点「启动桌面隔离」核对并确认后即可复用。",
+                    )
                 return report("full_unverified", "已识别影响普通公网选路的全隧道虚拟连接；严格接管条件尚未满足。" + cause)
         for i in identified:
             ips = {str(ipaddress.ip_interface((r["a"].split("%")[0], r["p"])).network)
@@ -1368,8 +1438,8 @@ def win_connection_overview(*, query=None):
         return report("query_error", "Windows 活动网卡或最佳路由信息读取不完整，本次连接类型未知。")
 
 
-def win_vpn_discover(*, query=None):
-    return _win_vpn_plan(_win_vpn_read(query=query))
+def win_vpn_discover(*, query=None, confirmed_outer=()):
+    return _win_vpn_plan(_win_vpn_read(query=query), confirmed_outer=confirmed_outer)
 
 
 def win_vpn_revalidate(vpn, *, overlay_index=None, query=None):

@@ -1886,6 +1886,42 @@ class WindowsVPNDiscoveryTests(unittest.TestCase):
         q = Mock(side_effect=RuntimeError("secret.example"))
         self.assertNotIn("secret.example", str(runtime.win_connection_overview(query=q)))
 
+    def test_generic_vpn_tap_driver_tcp_outer_and_confirmed_udp_outer(self):
+        import runtime
+        tap = self.snapshot()
+        tap["adapters"][1].update(t=6, tun_drv=True)
+        self.assertEqual(runtime._win_vpn_plan(tap).index, 9)
+        tap_untrusted = self.snapshot()
+        tap_untrusted["adapters"][1].update(t=6, tun_drv=False)
+        with self.assertRaisesRegex(RuntimeError, "以太型"):
+            runtime._win_vpn_plan(tap_untrusted)
+
+        tcp_vpn = self.snapshot()
+        tcp_vpn["routes"].append(dict(i=3, p="8.8.4.4/32", h="192.168.10.1", m=1))
+        tcp_vpn["tcp_peers"] = [dict(ip="8.8.4.4", proc="openvpn.exe")]
+        self.assertEqual(runtime._win_vpn_plan(tcp_vpn).outer_addresses, ("8.8.4.4",))
+
+        browser_spoof = self.snapshot()
+        browser_spoof["routes"].append(dict(i=3, p="8.8.4.4/32", h="192.168.10.1", m=1))
+        browser_spoof["tcp_peers"] = [dict(ip="8.8.4.4", proc="Claude.exe")]
+        with self.assertRaises(runtime.OuterRouteConfirmationRequired):
+            runtime._win_vpn_plan(browser_spoof)
+
+        udp_vpn = self.snapshot(scoped=True)
+        udp_vpn["routes"].append(dict(i=3, p="9.9.9.9/32", h="192.168.10.1", m=1))
+        with self.assertRaises(runtime.OuterRouteConfirmationRequired) as ctx:
+            runtime._win_vpn_plan(udp_vpn)
+        self.assertEqual(ctx.exception.candidates, ("9.9.9.9",))
+        admitted = runtime._win_vpn_plan(udp_vpn, confirmed_outer=("9.9.9.9",))
+        self.assertEqual(admitted.outer_addresses, ("9.9.9.9",))
+        # Revalidation preserves admitted outer addresses and rejects any newly added /32 bypass.
+        self.assertEqual(runtime._win_vpn_plan(udp_vpn, expected=admitted), admitted)
+        udp_vpn["routes"].append(dict(i=3, p="8.8.8.8/32", h="192.168.10.1", m=1))
+        with self.assertRaisesRegex(RuntimeError, "公网路由"):
+            runtime._win_vpn_plan(udp_vpn, expected=admitted)
+        with self.assertRaisesRegex(RuntimeError, "无效"):
+            runtime._win_vpn_plan(udp_vpn, confirmed_outer=("1.1.1.1",))
+
     @unittest.skipUnless(sys.platform == "win32", "requires the Windows network cmdlets")
     def test_actual_windows_snapshot_reads_only_current_compartment(self):
         import runtime

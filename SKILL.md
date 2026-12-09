@@ -2,7 +2,7 @@
 name: claude-care-oss
 description: Claude Desktop 本地网络隔离、环境体检、配置修复回滚与 10 秒断线防泄漏验收工具（基于 Python 3.9+ 标准库与外部 sing-box）。适用于审计、调试、优化或引导用户执行本机桌面隔离与验证；不用于自动修改当前代理/系统网络或宣称未实测平台通过。
 metadata:
-  version: "1.0.1-rc4.5"
+  version: "1.0.1-rc4.6"
 ---
 
 # Claude Care OSS
@@ -31,7 +31,7 @@ metadata:
 ## 核心机制与关键文件
 
 - [core/config_builder.py](core/config_builder.py)：生成标准节点模式（`build`）、macOS 复用现有 VPN 模式（`build_vpn`）和 Windows 复用现有 VPN 模式（`build_windows_vpn`）的 `sing-box` 配置；覆盖全进程树规则、置顶 `hijack-dns` 与 `killswitch_test` 模式切换。
-- [core/runtime.py](core/runtime.py)：外部 `sing-box` 发现、本地节点发现、macOS 隧道身份核对与认证环回桥接、macOS 原生管理员通道、Windows 活动 VPN 只读快照与出口核验。
+- [core/runtime.py](core/runtime.py)：外部 `sing-box` 发现、本地节点发现、macOS 隧道身份核对与认证环回桥接、macOS 原生管理员通道、Windows 活动全隧道 VPN（含内置 RAS、虚拟 TAP/Wintun 驱动识别、TCP 外层套接字归属与受控 `/32` 服务器确认）只读快照与出口核验。
 - [core/env_check.py](core/env_check.py)：公网出口/地理风险画像、系统 DNS 路径检查、macOS PKTAP（`WireCapture`/`VPNWireCapture`）及 `mDNSResponder` DoH 实时与归档取证（含 TUN 生命周期回溯窗）。
 - [core/optimizer.py](core/optimizer.py)：对 `claude_desktop_config.json` 与 `~/.claude/settings.json` 执行逐字节保留修改、`NODE_TLS_REJECT_UNAUTHORIZED=0` 修复、原子备份及 SHA-256 回滚。
 - [core/runner.py](core/runner.py)：CLI、macOS/Windows 隔离监督器、10 秒断线验收与内嵌本机回环 Web 控制台（`DASHBOARD_HTML`，精简为 5 个无重合导航页：`overview`/`ip`/`claude`/`history`/`settings`）。

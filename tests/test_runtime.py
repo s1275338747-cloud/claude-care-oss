@@ -1141,6 +1141,43 @@ class FixRegressionTests(unittest.TestCase):
                 self.assertRaisesRegex(RuntimeError, "发生变化"):
             runner.read_win_vpn_payload(tampered)
 
+        vpn_outer = runtime.WindowsVPN(
+            name="TunnelA", guid="00000000-0000-4000-8000-000000000009", index=9, address="10.8.0.2",
+            physical_indices=(3,), outer_addresses=("9.9.9.9",),
+            tun_addresses=("172.19.0.1/30", "fdfe:dcba:9876::1/126"), resolvers=("10.8.0.1",),
+            baseline_routes=(), baseline_dns=(), baseline_interfaces=(),
+        )
+        with patch.object(runtime, "win_vpn_discover", return_value=vpn_outer) as discover:
+            self.assertEqual(runner.read_win_vpn_payload(json.dumps(asdict(vpn_outer))), vpn_outer)
+        discover.assert_called_once_with(confirmed_outer=("9.9.9.9",))
+        with self.assertRaisesRegex(ValueError, "外层地址"):
+            runner.read_win_vpn_payload(json.dumps({**asdict(vpn_outer), "outer_addresses": ["192.168.1.5"]}))
+
+    def test_windows_page_start_confirms_third_party_vpn_outer_routes(self):
+        vpn_outer = runtime.WindowsVPN(
+            name="OpenVPN", guid="00000000-0000-4000-8000-000000000009", index=9, address="10.8.0.2",
+            physical_indices=(3,), outer_addresses=("9.9.9.9",),
+            tun_addresses=("172.19.0.1/30", "fdfe:dcba:9876::1/126"), resolvers=("10.8.0.1",),
+            baseline_routes=(), baseline_dns=(), baseline_interfaces=(),
+        )
+        pending = runtime.OuterRouteConfirmationRequired(("9.9.9.9",), "存在可能优先于项目 TUN 的公网路由")
+        with tempfile.TemporaryDirectory() as folder, \
+                patch.object(runner, "ROOT", Path(folder)), \
+                patch.object(runner.platform, "system", return_value="Windows"), \
+                patch.object(runtime, "find_sing_box", return_value=Path("sing-box.exe")), \
+                patch.object(runtime, "discover_nodes", return_value=([], [])), \
+                patch.object(runtime, "win_connection_overview", return_value={"state": "full_unverified", "message": "ok", "can_preflight": False}):
+            with patch.object(runtime, "win_vpn_discover", side_effect=[pending, vpn_outer]) as discover, \
+                    patch("builtins.input", return_value="y"), \
+                    contextlib.redirect_stdout(io.StringIO()):
+                res = runner.setup_nodes(ready=True, offer_vpn=True, graphical=True)
+            self.assertEqual(res, vpn_outer)
+            self.assertEqual(discover.call_args_list[1].kwargs["confirmed_outer"], ("9.9.9.9",))
+            with patch.object(runtime, "win_vpn_discover", side_effect=pending), \
+                    patch("builtins.input", return_value="q"), \
+                    contextlib.redirect_stdout(io.StringIO()):
+                self.assertEqual(runner.setup_nodes(ready=True, offer_vpn=True, graphical=True), 1)
+
     def test_dashboard_allows_manual_stop_while_acceptance_waits_for_exit(self):
         from unittest.mock import Mock
         model = runner.DashboardState()
