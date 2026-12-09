@@ -1092,7 +1092,7 @@ $adapters = @(foreach ($a in $all) {
         vms=$vms; tun_drv=[bool]$tun_drv }
 })
 $ifs = @(Get-NetIPInterface -PolicyStore ActiveStore | Where-Object ConnectionState -eq Connected |
-    ForEach-Object { [pscustomobject]@{ i=[int]$_.InterfaceIndex; family=[int]$_.AddressFamily; metric=[int]$_.InterfaceMetric } })
+    ForEach-Object { [pscustomobject]@{ i=[int]$_.InterfaceIndex; family=[int]$_.AddressFamily; metric=[int]$_.InterfaceMetric; fwd=([string]$_.Forwarding -eq 'Enabled') } })
 $ips = @(Get-NetIPAddress -PolicyStore ActiveStore | Where-Object { $_.AddressState -eq 'Preferred' -and !$_.SkipAsSource } |
     ForEach-Object { [pscustomobject]@{ i=[int]$_.InterfaceIndex; a=[string]$_.IPAddress; p=[int]$_.PrefixLength } })
 $routes = @(Get-NetRoute -PolicyStore ActiveStore | ForEach-Object {
@@ -1127,6 +1127,28 @@ if ([int]$env:CARE_VPN_BOUND_INDEX) {
     $scoped = @(foreach ($to in $targets) { Selected $to ([int]$env:CARE_VPN_BOUND_INDEX) })
 }
 if ([int]$env:CARE_VPN_PROJECT_INDEX) { $selected += @(Selected '2606:4700:4700::1111' 0) }
+$loopback_ids = @($adapters | Where-Object { $_.t -eq 24 -and -not $_.physical -and -not $_.hw -and -not $_.vms } | ForEach-Object { $_.i })
+$v6_sinks = @()
+if ($loopback_ids.Count) {
+    foreach ($r in @($routes | Where-Object { $_.i -in $loopback_ids -and $_.p -like '*:*' -and $_.h -eq '::' })) {
+        $parts = $r.p -split '/'
+        $plen = if ($parts.Count -eq 2) { [int]$parts[1] } else { -1 }
+        if ($plen -ge 2 -and $plen -le 127 -and $parts[0] -ne '::1' -and $parts[0] -notmatch '^(?i)(fe[89ab]|fc|fd|ff)') {
+            try {
+                $rows = @(Find-NetRoute -RemoteIPAddress $parts[0])
+                $rt = @($rows | Where-Object { $_.CimClass.CimClassName -eq 'MSFT_NetRoute' })
+                if ($rt.Count -eq 1) {
+                    $v6_sinks += [pscustomobject]@{ p=[string]$r.p; i=[int]$rt[0].InterfaceIndex; matched=[string]$rt[0].DestinationPrefix; h=[string]$rt[0].NextHop }
+                } else {
+                    $v6_sinks += [pscustomobject]@{ p=[string]$r.p; i=-1; matched=''; h='' }
+                }
+            } catch {
+                $v6_sinks += [pscustomobject]@{ p=[string]$r.p; i=-1; matched=''; h='' }
+            }
+            if ($v6_sinks.Count -ge 16) { break }
+        }
+    }
+}
 $tcp_peers = @()
 try {
     $phys_ips = @($ips | Where-Object { $_.i -in $phys } | ForEach-Object { $_.a })
@@ -1145,7 +1167,7 @@ try {
     }
 } catch {}
 @{ adapters=$adapters; ifs=$ifs; ips=$ips; routes=$routes; dns=$dns; native=$native;
-    tcp_peers=$tcp_peers; selected=$selected; scoped=$scoped } | ConvertTo-Json -Depth 5 -Compress
+    tcp_peers=$tcp_peers; v6_sinks=$v6_sinks; selected=$selected; scoped=$scoped } | ConvertTo-Json -Depth 5 -Compress
 """
 
 
@@ -1201,9 +1223,18 @@ def _win_vpn_address(prefixes, occupied):
 class OuterRouteConfirmationRequired(RuntimeError):
     """Raised when a Windows full-tunnel VPN only lacks outer /32 server confirmation."""
 
-    def __init__(self, candidates, message):
+    def __init__(self, candidates, message, binding=None):
         super().__init__(message)
         self.candidates = tuple(candidates)
+        self.binding = binding
+
+
+_TRUSTED_WIN_VPN_PROC = re.compile(
+    r"(?i)^(?:openvpn|openvpnserv|openvpnserv2|openvpnconnect|openvpn-gui|ovpnconnector|"
+    r"wireguard|wg|wg-quick|tailscale|tailscaled|zerotier-one|sing-box|mihomo|clash-verge|clash|"
+    r"v2ray|xray|hysteria|ss-local|vpnagent|vpnagentd|protonvpn|mullvad-daemon|mullvad-vpn|"
+    r"nordvpn-service|surfshark)(?:\.exe)?$"
+)
 
 
 def _win_vpn_plan(data, expected=None, overlay=0, *, confirmed_outer=()):
@@ -1250,7 +1281,7 @@ def _win_vpn_plan(data, expected=None, overlay=0, *, confirmed_outer=()):
             raise RuntimeError("已选择的 VPN 连接身份发生变化")
         if {r["to"] for r in ordinary} != v4_targets | ({"2606:4700:4700::1111"} if overlay else set()):
             raise RuntimeError("Windows 普通选路采样不完整")
-        if any(r["i"] != (overlay or index) for r in ordinary):
+        if any(r["i"] != (overlay or index) for r in ordinary if r["to"] in v4_targets):
             raise RuntimeError("公网选路不再使用本轮预期网卡")
         for r in [*best, *ordinary]:
             if addr(r["to"]) not in network(r["p"]):
@@ -1262,9 +1293,15 @@ def _win_vpn_plan(data, expected=None, overlay=0, *, confirmed_outer=()):
         elif any(a["n"].casefold() == "claudecare" for a in adapters):
             raise RuntimeError("已检测到项目 TUN，请先完成现有会话的恢复")
         guids = {a["i"]: str(UUID(a["g"].strip("{}"))) for a in adapters}
-        ifs = tuple(sorted((r["i"], r["family"], r["metric"], guids.get(r["i"], "")) for r in data["ifs"]
-                           if r["i"] != overlay))
-        metrics = {i: metric for i, family, metric, _ in ifs if family == 2}  # Windows AF_INET.
+        ifs = tuple(sorted((r["i"], r["family"], r["metric"], guids.get(r["i"], ""), bool(r.get("fwd", False)))
+                           for r in data["ifs"] if r["i"] != overlay))
+        metrics = {i: metric for i, family, metric, _, _ in ifs if family == 2}  # Windows AF_INET.
+        v6_ifs = {r["i"]: r.get("fwd") for r in data["ifs"] if r["i"] != overlay and r["family"] == 23}
+        loopback_sinks = {
+            a["i"] for a in adapters
+            if a["i"] != overlay and a["t"] == 24 and not a["physical"] and not a["hw"] and not a["vms"]
+            and v6_ifs.get(a["i"]) is False
+        }
         connected_v4 = set(metrics)
         physical = tuple(sorted(a["i"] for a in adapters if a["physical"] and a["hw"] and a["i"] in connected_v4))
         ips = [(r["i"], addr(r["a"].split("%")[0]), r["p"]) for r in data["ips"] if r["i"] != overlay]
@@ -1307,9 +1344,9 @@ def _win_vpn_plan(data, expected=None, overlay=0, *, confirmed_outer=()):
                 outer = addr(peer.get("ip", ""))
             except ValueError:
                 continue
-            proc_name = str(peer.get("proc") or "")
-            if (outer.version == 4 and outer.is_global and not outer.is_multicast and proc_name
-                    and not re.fullmatch(r"(?i)(claude|chrome|msedge|firefox|brave|opera|vivaldi|arc|iexplore)(?:\.exe)?", proc_name)):
+            proc_name = str(peer.get("proc") or "").strip()
+            if (outer.version == 4 and outer.is_global and not outer.is_multicast
+                    and _TRUSTED_WIN_VPN_PROC.fullmatch(proc_name)):
                 allowed_outer.add(str(outer))
         explicit_outer = set()
         for raw_ip in (confirmed_outer or ()):
@@ -1321,7 +1358,8 @@ def _win_vpn_plan(data, expected=None, overlay=0, *, confirmed_outer=()):
             explicit_outer.update(expected.outer_addresses)
         allowed_outer.update(explicit_outer)
         exceptions = set()
-        pending_outer = set()
+        pending_outer = {}
+        loopback_v6_routes = []
         non_host_violation = False
         for i, net, hop, _ in routes:
             if net.prefixlen <= 1 or any(net.subnet_of(n) for n in (local4 if net.version == 4 else local6)):
@@ -1329,23 +1367,78 @@ def _win_vpn_plan(data, expected=None, overlay=0, *, confirmed_outer=()):
             if (net.prefixlen == net.max_prefixlen and
                     any(i == j and net.network_address == ip for j, ip, _ in ips)):
                 continue
+            if (i in loopback_sinks and net.version == 6 and hop == "::"
+                    and 2 <= net.prefixlen < net.max_prefixlen):
+                loopback_v6_routes.append((i, net))
+                continue
             host_ip = str(net.network_address)
             if (i, hop) in gateways and net.version == 4 and net.prefixlen == 32:
                 if host_ip in allowed_outer and host_ip not in exceptions:
                     exceptions.add(host_ip)
                     continue
                 if host_ip not in allowed_outer and host_ip not in v4_targets:
-                    pending_outer.add(host_ip)
+                    pending_outer[host_ip] = (i, hop)
                     continue
             non_host_violation = True
             break
+        if not non_host_violation and loopback_v6_routes:
+            raw_sinks = data.get("v6_sinks")
+            if len(loopback_v6_routes) > 16 or not isinstance(raw_sinks, list):
+                non_host_violation = True
+            else:
+                v6_sinks = {row.get("p"): row for row in raw_sinks if isinstance(row, dict)}
+                for lb_i, lb_net in loopback_v6_routes:
+                    for other_i, other_net, _, _ in routes:
+                        if other_i in loopback_sinks or other_net.version != 6:
+                            continue
+                        if any(other_net.subnet_of(n) for n in local6):
+                            continue
+                        if (other_net.prefixlen == other_net.max_prefixlen
+                                and any(other_i == j and other_net.network_address == ip for j, ip, _ in ips)):
+                            continue
+                        if other_net.overlaps(lb_net) and other_net.prefixlen >= lb_net.prefixlen:
+                            non_host_violation = True
+                            break
+                    if non_host_violation:
+                        break
+                    probe = v6_sinks.get(str(lb_net))
+                    if not isinstance(probe, dict) or not probe.get("matched"):
+                        non_host_violation = True
+                        break
+                    matched_net = network(probe["matched"])
+                    ok_loopback = (probe.get("i") == lb_i and probe.get("h") == "::" and matched_net == lb_net)
+                    ok_overlay = bool(
+                        overlay
+                        and probe.get("i") == overlay
+                        and probe.get("h") == "::"
+                        and lb_net.network_address in matched_net
+                        and matched_net.prefixlen >= 2
+                        and (overlay, str(matched_net)) in installed_prefixes
+                    )
+                    if not (ok_loopback or ok_overlay):
+                        non_host_violation = True
+                        break
         if non_host_violation:
             raise RuntimeError("存在可能优先于项目 TUN 的公网路由，无法证实全部物理出口例外")
+        if overlay:
+            for r in ordinary:
+                if r["to"] == "2606:4700:4700::1111":
+                    if r["i"] == overlay:
+                        continue
+                    if not (r["i"] in loopback_sinks and any(
+                            lb_i == r["i"] and addr(r["to"]) in lb_net and network(r["p"]) == lb_net
+                            for lb_i, lb_net in loopback_v6_routes)):
+                        raise RuntimeError("公网选路不再使用本轮预期网卡")
         if pending_outer:
             if len(pending_outer) <= 8 and expected is None:
+                binding = (
+                    name, guid, index, source, physical,
+                    tuple((ip, pending_outer[ip][0], pending_outer[ip][1]) for ip in sorted(pending_outer)),
+                )
                 raise OuterRouteConfirmationRequired(
                     sorted(pending_outer),
                     "存在可能优先于项目 TUN 的公网路由，无法证实全部物理出口例外",
+                    binding=binding,
                 )
             raise RuntimeError("存在可能优先于项目 TUN 的公网路由，无法证实全部物理出口例外")
         stable_routes = tuple(sorted((i, str(net), h, m) for i, net, h, m in routes))

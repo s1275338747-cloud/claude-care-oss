@@ -40,7 +40,7 @@ import config_builder as cfg
 import env_check as env
 
 ROOT = CORE.parent
-VERSION = "1.0.1-rc4.6"
+VERSION = "1.0.1-rc4.7"
 STATE = Path("/var/run/claude-care-oss")
 CONTROL = STATE / "control.sock"
 
@@ -68,7 +68,7 @@ def check(nodes, save=False):
         data["desktop_preflight"] = {"node_config": node_config, "node_connectivity": "untested",
                                      "isolation_action": "none"}
         message = {"placeholder": "当前是占位节点，配置校验仅检查模板语法。",
-                   "configured": "已读取节点配置，节点连通性需在「Claude 设置」验证。",
+                   "configured": "已读取节点配置，节点连通性需在「配置与隔离」验证。",
                    "invalid": "本地节点配置无效，请检查所选节点。"}
         print("Windows 桌面体检：" + message[node_config] + "体检不会启动隔离。")
     if save:
@@ -1399,29 +1399,47 @@ def setup_nodes(ready=False, inspect=False, offer_vpn=False, *, graphical=False)
         if platform.system() == "Windows" and (inspect or not choices):
             print(runtime.win_connection_overview()["message"])
         if not choices and platform.system() == "Windows":
+            vpn_error = None
             if ready and offer_vpn:
                 vpn = None
                 try:
                     vpn = runtime.win_vpn_discover()
                 except runtime.OuterRouteConfirmationRequired as pending:
                     print("已识别活动 Windows 全隧道 VPN，物理默认网关存在以下公网 /32 例外路由：")
-                    print("  " + "、".join(pending.candidates))
+                    if getattr(pending, "binding", None):
+                        print(f"  活动 VPN：{pending.binding[0]}（源地址 {pending.binding[3]}）")
+                        for ip, gw_idx, hop in pending.binding[5]:
+                            print(f"  {ip}/32 -> 物理接口 {gw_idx} 网关 {hop}")
+                    else:
+                        print("  " + "、".join(pending.candidates))
                     print("第三方 VPN（如 OpenVPN / WireGuard）通常会为连接 VPN 服务器保留此类 /32 路由，但系统无法独立证实其用途。")
                     answer = input("请核对以上地址是否为你的 VPN 服务器 IP（输入 Y 确认复用并继续，Q 取消）：").strip().lower()
                     if answer in ("y", "yes"):
                         vpn = runtime.win_vpn_discover(confirmed_outer=pending.candidates)
+                        binding = getattr(pending, "binding", None)
+                        baseline_hops = {(r_i, r_net, r_hop) for r_i, r_net, r_hop, _ in vpn.baseline_routes}
+                        if binding and ((vpn.name, vpn.guid, vpn.index, vpn.address, vpn.physical_indices) != binding[:5]
+                                        or not set(pending.candidates) <= set(vpn.outer_addresses)
+                                        or not all((gw_idx, f"{ip}/32", hop) in baseline_hops
+                                                   for ip, gw_idx, hop in binding[5])):
+                            raise RuntimeError("确认期间 Windows VPN 连接或物理路由已变化，已中止复用")
                     else:
                         print("已取消复用当前 VPN，未启动桌面隔离。")
                         return 1
-                except RuntimeError:
+                except RuntimeError as exc:
                     vpn = None
+                    vpn_error = str(exc)
                 if vpn is not None:
                     print("已发现活动 Windows 全隧道 VPN。将核对绑定出口并隔离 Claude（无需填写节点）。")
                     if graphical or not input("按回车复用当前 VPN 启动隔离，输入 Q 退出：").strip():
                         return vpn
                     return 1
-            message = ("Windows 隔离未启动：未发现可验证的代理节点。只用 VPN 也可以预览和优化本机 Claude 设置；"
-                       ".ovpn 文件无需导入。若另有可用代理，可在「Claude 设置」点「自动读取或导入节点」。")
+            if vpn_error:
+                message = (f"Windows 隔离未启动：{vpn_error}。只用 VPN 也可预览和优化本机 Claude 配置；"
+                           ".ovpn 文件无需导入。若另有可用代理，可在「配置与隔离」点「自动读取或导入节点」。")
+            else:
+                message = ("Windows 隔离未启动：未发现可验证的代理节点。只用 VPN 也可以预览和优化本机 Claude 配置；"
+                           ".ovpn 文件无需导入。若另有可用代理，可在「配置与隔离」点「自动读取或导入节点」。")
             if ready and not inspect:
                 print("FAIL — " + message, flush=True)
                 return 1
@@ -4343,8 +4361,8 @@ function workflowConnection(plan, platform, preflight) {
   const c=plan?.connection;
   if (!c) return "";
   if (platform==="Darwin" && c.state==="tunnel_sampled" && c.proxy_candidates===0) {
-    const stamp=preflight?.status==="pass" && preflight.at_utc ? "上次 VPN 预检通过 · "+localDate(preflight.at_utc)+"。":"";
-    return stamp+"已检测到活动隧道。可用已有 VPN 验收，无需填写节点；启动时将自动复核。";
+    const stamp=preflight?.status==="pass" && preflight.at_utc ? "上次 VPN 预检通过 · "+localDate(preflight.at_utc)+"。":"已检测到活动隧道（尚未完成本轮布局预检）。";
+    return stamp+"可用已有 VPN 验收，无需填写节点；启动时将先执行布局预检与复核。";
   }
   if (platform==="Windows" && c.state==="preflight_ready" && c.proxy_candidates===0) {
     return "已检测到可复用的 Windows 全隧道 VPN。无需填写节点；启动桌面隔离时将先验证出口并接管。";
@@ -4474,7 +4492,7 @@ function renderState() {
     windows?(connection?.can_preflight && connection?.proxy_candidates===0?"已检测到可复用的 Windows 活动 VPN。请在下方手动启动隔离、执行 10 秒断线验收并恢复原网络。":"Windows 桌面隔离支持复用全隧道 VPN 或验证代理连接，请在下方手动启动、验收与恢复。"):"本机可使用环境体检。桌面隔离支持 macOS 和 Windows。"));
   let hint=otherControl?(mac?"请使用启动本轮隔离的工作台。":"验收前先在 Claude 加载在线内容，停止前请完全退出 Claude。"):session.active?(windows?"上次启动已通过隔离进程认证，可点「10 秒断线验收」核对实际保护。":"手动隔离已就绪，可在下方继续验收或恢复。"):mac?"Claude 已打开时，请先保存工作并退出；验收期间请保持测试窗口空闲。":"保存工作并从系统托盘完全退出 Claude，然后点「启动桌面隔离」并按 UAC 提示授权。工作台会重新打开 Claude。";
   if (!mac && !windows) hint="";
-  if (windows && connection?.proxy_candidates===0 && !connection?.can_preflight && !session.active && !otherControl) hint=connection?.state==="full_unverified"?"已检测到第三方全隧道 VPN（物理网卡含待确认的服务器 /32 例外路由）。请先退出 Claude，再点「启动桌面隔离」核对并确认 VPN 服务器 IP 后复用，或展开导入代理节点。":"本轮没有可供 Windows 隔离验证的代理。可以展开「手动隔离与连接设置」检测或导入连接。";
+  if (windows && connection?.proxy_candidates===0 && !connection?.can_preflight && !session.active && !otherControl) hint=connection?.state==="full_unverified"?(connection?.message || "已检测到第三方全隧道 VPN，但严格接管条件尚未满足。请先退出 Claude，核对网络与连接设置，或展开导入代理节点。"):"本轮没有可供 Windows 隔离验证的代理。可以展开「手动隔离与连接设置」检测或导入连接。";
   if (windows && connection?.proxy_candidates===0 && connection?.can_preflight && !session.active && !otherControl) hint="已识别可复用的活动 VPN。请保存并从系统托盘完全退出 Claude，再点「启动桌面隔离」并按 UAC 提示授权。";
   if (!planReady && !otherControl && !session.active) hint=job.status==="error"?"请在下方「配置详情与备份」重新读取配置。":"";
   if (planReady && (mac||windows) && !deps.sing_box && !session.active) hint="桌面隔离需要 sing-box。"+(deps.install||"请先安装后重新打开工作台。");

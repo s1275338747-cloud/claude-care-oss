@@ -1173,6 +1173,52 @@ class FixRegressionTests(unittest.TestCase):
                 res = runner.setup_nodes(ready=True, offer_vpn=True, graphical=True)
             self.assertEqual(res, vpn_outer)
             self.assertEqual(discover.call_args_list[1].kwargs["confirmed_outer"], ("9.9.9.9",))
+
+    def test_windows_setup_nodes_surfaces_vpn_failure_and_binding_mismatch(self):
+        with tempfile.TemporaryDirectory() as folder, \
+                patch.object(runner, "ROOT", Path(folder)), \
+                patch.object(runner.platform, "system", return_value="Windows"), \
+                patch.object(runtime, "find_sing_box", return_value=Path("sing-box.exe")), \
+                patch.object(runtime, "discover_nodes", return_value=([], [])), \
+                patch.object(runtime, "win_connection_overview",
+                             return_value={"state": "full_unverified", "message": "ok", "can_preflight": False}):
+            out = io.StringIO()
+            with patch.object(runtime, "win_vpn_discover",
+                              side_effect=RuntimeError("存在可能优先于项目 TUN 的公网路由")), \
+                    contextlib.redirect_stdout(out):
+                rc = runner.setup_nodes(ready=True, offer_vpn=True, graphical=True)
+            self.assertEqual(rc, 1)
+            self.assertIn("存在可能优先于项目 TUN 的公网路由", out.getvalue())
+            self.assertIn("配置与隔离", out.getvalue())
+            self.assertNotIn("「Claude 设置」", out.getvalue())
+
+            pending = runtime.OuterRouteConfirmationRequired(
+                ("9.9.9.9",), "need confirm",
+                binding=("OpenVPN", "00000000-0000-4000-8000-000000000009", 9, "10.8.0.2", (3,), (("9.9.9.9", 3, "192.168.10.1"),)),
+            )
+            drifted = runtime.WindowsVPN(
+                name="OtherVPN", guid="00000000-0000-4000-8000-000000000010", index=10, address="10.9.0.2",
+                physical_indices=(3,), outer_addresses=("9.9.9.9",),
+                tun_addresses=("172.19.0.1/30", "fdfe:dcba:9876::1/126"), resolvers=("10.8.0.1",),
+                baseline_routes=(), baseline_dns=(), baseline_interfaces=(),
+            )
+            with patch.object(runtime, "win_vpn_discover", side_effect=[pending, drifted]), \
+                    patch("builtins.input", return_value="y"), \
+                    contextlib.redirect_stdout(io.StringIO()), \
+                    self.assertRaisesRegex(RuntimeError, "已中止复用"):
+                runner.setup_nodes(ready=True, offer_vpn=True, graphical=True)
+
+            hop_changed = runtime.WindowsVPN(
+                name="OpenVPN", guid="00000000-0000-4000-8000-000000000009", index=9, address="10.8.0.2",
+                physical_indices=(3,), outer_addresses=("9.9.9.9",),
+                tun_addresses=("172.19.0.1/30", "fdfe:dcba:9876::1/126"), resolvers=("10.8.0.1",),
+                baseline_routes=((3, "9.9.9.9/32", "192.168.10.254", 1),), baseline_dns=(), baseline_interfaces=(),
+            )
+            with patch.object(runtime, "win_vpn_discover", side_effect=[pending, hop_changed]), \
+                    patch("builtins.input", return_value="y"), \
+                    contextlib.redirect_stdout(io.StringIO()), \
+                    self.assertRaisesRegex(RuntimeError, "已中止复用"):
+                runner.setup_nodes(ready=True, offer_vpn=True, graphical=True)
             with patch.object(runtime, "win_vpn_discover", side_effect=pending), \
                     patch("builtins.input", return_value="q"), \
                     contextlib.redirect_stdout(io.StringIO()):
@@ -1268,3 +1314,43 @@ class FixRegressionTests(unittest.TestCase):
             self.assertTrue(any(n.endswith("macos/0-体检与一键优化.command") for n in names))
             self.assertTrue(any(n.endswith("macos/_stage.sh") for n in names))
             self.assertFalse(any("/logs/" in n or "/bin/" in n or n.endswith("/nodes.json") for n in names))
+
+    def test_release_packager_and_stage_reject_symlinks_and_duplicate_entries(self):
+        import importlib.util, subprocess, zipfile
+        pkg_path = Path(__file__).resolve().parent.parent / "scripts" / "package_release.py"
+        spec = importlib.util.spec_from_file_location("package_release", pkg_path)
+        pkg = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(pkg)
+        with tempfile.TemporaryDirectory() as raw:
+            root = Path(raw).resolve()
+            (root / "core").mkdir()
+            (root / "macos").mkdir()
+            (root / "core" / "runner.py").write_text('VERSION = "9.9.9"\n', encoding="utf-8")
+            (root / "macos" / "_stage.sh").write_text("#!/bin/sh\n", encoding="utf-8")
+            outside = root / "secret.txt"
+            outside.write_text("leak", encoding="utf-8")
+            (root / "core" / "evil.py").symlink_to(outside)
+            with self.assertRaisesRegex(ValueError, "符号链接"):
+                pkg.collect_release_files(root)
+            dup_zip = root / "dup.zip"
+            with zipfile.ZipFile(dup_zip, "w") as zf:
+                zf.writestr("claude-care-oss/LICENSE", "a")
+                zf.writestr("claude-care-oss/LICENSE", "b")
+            with self.assertRaisesRegex(ValueError, "重复"):
+                pkg.verify_archive(dup_zip)
+
+            fake_home = root / "home"
+            downloads = fake_home / "Downloads" / "pkg"
+            (downloads / "core").mkdir(parents=True)
+            (downloads / "macos").mkdir(parents=True)
+            (downloads / "core" / "runner.py").write_text('VERSION = "9.9.9-sym"\n', encoding="utf-8")
+            (downloads / "README.md").write_text("changed top file\n", encoding="utf-8")
+            (downloads / "core" / "link.py").symlink_to(outside)
+            stage_src = (Path(__file__).resolve().parent.parent / "macos" / "_stage.sh").read_text(encoding="utf-8")
+            (downloads / "macos" / "_stage.sh").write_text(stage_src, encoding="utf-8")
+            probe = downloads / "macos" / "probe.command"
+            probe.write_text('#!/bin/sh\nset -eu\n. "$(dirname "$0")/_stage.sh" "${1:-}"\n', encoding="utf-8")
+            probe.chmod(0o755)
+            res = subprocess.run(["/bin/sh", str(probe)], capture_output=True, text=True,
+                                 env={**os.environ, "HOME": str(fake_home)}, timeout=15)
+            self.assertNotEqual(res.returncode, 0)

@@ -1922,6 +1922,90 @@ class WindowsVPNDiscoveryTests(unittest.TestCase):
         with self.assertRaisesRegex(RuntimeError, "无效"):
             runtime._win_vpn_plan(udp_vpn, confirmed_outer=("1.1.1.1",))
 
+        # Ordinary non-VPN processes with TCP sockets do NOT auto-admit outer /32 routes.
+        cli_spoof = self.snapshot()
+        cli_spoof["routes"].append(dict(i=3, p="8.8.4.4/32", h="192.168.10.1", m=1))
+        cli_spoof["tcp_peers"] = [dict(ip="8.8.4.4", proc="curl.exe")]
+        with self.assertRaises(runtime.OuterRouteConfirmationRequired):
+            runtime._win_vpn_plan(cli_spoof)
+
+    def test_windows_loopback_v6_sinks_openvpn_connect_and_overlay_revalidation(self):
+        import runtime
+        def loopback_snapshot(*, overlay=False, fwd=False, sink_mismatch=False):
+            d = self.snapshot(scoped=True, overlay=overlay)
+            d["adapters"].insert(0, {
+                "i": 1, "n": "Loopback Pseudo-Interface 1",
+                "g": "{00000000-0000-4000-8000-000000000001}",
+                "t": 24, "hw": False, "physical": False, "vms": False, "tun_drv": False,
+            })
+            d["adapters"][2]["tun_drv"] = True
+            d["ifs"].append({"i": 1, "family": 23, "metric": 75, "fwd": fwd})
+            d["ips"].append({"i": 1, "a": "::1", "p": 128})
+            d["routes"].extend([
+                {"i": 1, "p": "::1/128", "h": "::", "m": 256},
+                {"i": 1, "p": "fe80::/64", "h": "::", "m": 256},
+                {"i": 1, "p": "2000::/4", "h": "::", "m": 256},
+                {"i": 1, "p": "3000::/4", "h": "::", "m": 256},
+                {"i": 3, "p": "9.9.9.9/32", "h": "192.168.10.1", "m": 1},
+            ])
+            if not overlay:
+                d["v6_sinks"] = [
+                    {"p": "2000::/4", "i": 3 if sink_mismatch else 1, "matched": "2000::/4", "h": "::"},
+                    {"p": "3000::/4", "i": 1, "matched": "3000::/4", "h": "::"},
+                ]
+            else:
+                d["v6_sinks"] = [
+                    {"p": "2000::/4", "i": 1, "matched": "2000::/4", "h": "::"},
+                    {"p": "3000::/4", "i": 3 if sink_mismatch else 1, "matched": "3000::/4", "h": "::"},
+                ]
+                d["selected"][-1] = {"to": "2606:4700:4700::1111", "i": 1, "a": "::1", "p": "2000::/4"}
+            return d
+
+        base = loopback_snapshot()
+        with self.assertRaises(runtime.OuterRouteConfirmationRequired) as ctx:
+            runtime._win_vpn_plan(base)
+        self.assertEqual(ctx.exception.candidates, ("9.9.9.9",))
+        self.assertIsNotNone(ctx.exception.binding)
+        overview = runtime.win_connection_overview(query=Mock(return_value=json.dumps(base)))
+        self.assertEqual(overview["state"], "full_unverified")
+        self.assertNotIn("9.9.9.9", overview["message"])
+
+        admitted = runtime._win_vpn_plan(base, confirmed_outer=("9.9.9.9",))
+        self.assertEqual(admitted.outer_addresses, ("9.9.9.9",))
+        over = loopback_snapshot(overlay=True)
+        self.assertEqual(runtime._win_vpn_plan(over, expected=admitted, overlay=19), admitted)
+
+        # Counterexamples must fail closed.
+        missing_sinks = loopback_snapshot()
+        del missing_sinks["v6_sinks"]
+        with self.assertRaisesRegex(RuntimeError, "公网路由"):
+            runtime._win_vpn_plan(missing_sinks, confirmed_outer=("9.9.9.9",))
+        missing_v6_if = loopback_snapshot()
+        missing_v6_if["ifs"] = [r for r in missing_v6_if["ifs"] if not (r["i"] == 1 and r["family"] == 23)]
+        with self.assertRaisesRegex(RuntimeError, "公网路由"):
+            runtime._win_vpn_plan(missing_v6_if, confirmed_outer=("9.9.9.9",))
+        fwd_on = loopback_snapshot(fwd=True)
+        with self.assertRaisesRegex(RuntimeError, "公网路由"):
+            runtime._win_vpn_plan(fwd_on, confirmed_outer=("9.9.9.9",))
+        if overlay_wrong := loopback_snapshot(overlay=True):
+            overlay_wrong["selected"][-1]["i"] = 3
+            with self.assertRaisesRegex(RuntimeError, "预期网卡|路由表"):
+                runtime._win_vpn_plan(overlay_wrong, expected=admitted, overlay=19)
+        overlay_3000_mismatch = loopback_snapshot(overlay=True, sink_mismatch=True)
+        with self.assertRaisesRegex(RuntimeError, "公网路由"):
+            runtime._win_vpn_plan(overlay_3000_mismatch, expected=admitted, overlay=19)
+        overlay_uninstalled_match = loopback_snapshot(overlay=True)
+        overlay_uninstalled_match["v6_sinks"][0] = {"p": "2000::/4", "i": 19, "matched": "2000::/4", "h": "::"}
+        with self.assertRaisesRegex(RuntimeError, "公网路由"):
+            runtime._win_vpn_plan(overlay_uninstalled_match, expected=admitted, overlay=19)
+        mismatch = loopback_snapshot(sink_mismatch=True)
+        with self.assertRaisesRegex(RuntimeError, "公网路由"):
+            runtime._win_vpn_plan(mismatch, confirmed_outer=("9.9.9.9",))
+        phys_shadow = loopback_snapshot()
+        phys_shadow["routes"].append({"i": 3, "p": "2000::/5", "h": "::", "m": 1})
+        with self.assertRaisesRegex(RuntimeError, "公网路由"):
+            runtime._win_vpn_plan(phys_shadow, confirmed_outer=("9.9.9.9",))
+
     @unittest.skipUnless(sys.platform == "win32", "requires the Windows network cmdlets")
     def test_actual_windows_snapshot_reads_only_current_compartment(self):
         import runtime

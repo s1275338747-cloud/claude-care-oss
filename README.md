@@ -2,7 +2,7 @@
 
 Claude Care OSS 是 Claude Desktop 的本地网络诊断与隔离工具。图形工作台可以检查出口与 DNS、预览和回滚配置优化，并通过真实 Claude 请求验证断线保护。Python 3.9+ 标准库负责诊断和进程管理，独立安装的 sing-box 负责 TUN 和网络分流。
 
-## macOS 与 Windows 本机读取与优化（1.0.1-rc4.6 测试版）
+## macOS 与 Windows 本机读取与优化（1.0.1-rc4.7 测试版）
 
 保持自己的 VPN 或代理客户端在线，解压本测试版。Mac 双击 `macos/0-体检与一键优化.command`（若位于「下载 / 文稿 / 桌面」目录，会自动同步纯净副本到 `~/Library/Application Support/ClaudeCareOSS/<版本>` 以避开 macOS 隐私目录拦截），Windows 双击 `windows/0-check-and-optimize.bat`。左侧导航精简为 5 个无重合页面（`运行总览`、`网络与检测`、`配置与隔离`、`历史报告`、`系统设置`）。「运行总览」会自动读取本机配置。Mac 上如无配置要改，直接点「一键检测并优化」（发现配置冲突时显示为「一键检测并修复优化」）。工作台自动完成配置校验、公网/DNS 与 VPN 体检、一次授权启动、10 秒断线防泄漏验证与自动恢复，并展示阶段进度及最终结果。
 
@@ -14,12 +14,12 @@ Mac 上若 Claude 已打开，请先保存并按 ⌘Q 退出，工作台会继�
 
 工作台分别显示连接识别、配置优化、隔离会话和断线验收结果。Windows 通用版可通过已验证的代理节点启动隔离，也可复用系统自带 VPN 或第三方全隧道 VPN（如 OpenVPN / WireGuard / Mullvad 等；尚待 Windows 真机实机验收）。只有无法确认外层传输或分流布局的场景，页面会显示已知信息以及未验证的部分。
 
-### 下载双端通用预发布包（1.0.1-rc4.6）
+### 下载双端通用预发布包（1.0.1-rc4.7）
 
 | 选择系统 | 压缩包 | 解压后双击 |
 | --- | --- | --- |
-| **macOS 通用版**（保留脚本执行权限 + 下载目录自动落盘） | **[claude-care-oss-v1.0.1-rc4.6-macos.zip](https://github.com/s1275338747-cloud/claude-care-oss/releases/download/v1.0.1-rc4.6/claude-care-oss-v1.0.1-rc4.6-macos.zip)** | `macos/0-体检与一键优化.command` |
-| **Windows 通用版**（支持代理节点 + 通用全隧道 VPN 确认） | **[claude-care-oss-v1.0.1-rc4.6-windows.zip](https://github.com/s1275338747-cloud/claude-care-oss/releases/download/v1.0.1-rc4.6/claude-care-oss-v1.0.1-rc4.6-windows.zip)** | `windows/0-check-and-optimize.bat` |
+| **macOS 通用版**（保留脚本执行权限 + 下载目录自动落盘 + 纯 IPv4 VPN 兼容） | **[claude-care-oss-v1.0.1-rc4.7-macos.zip](https://github.com/s1275338747-cloud/claude-care-oss/releases/download/v1.0.1-rc4.7/claude-care-oss-v1.0.1-rc4.7-macos.zip)** | `macos/0-体检与一键优化.command` |
+| **Windows 通用版**（支持代理节点 + 通用全隧道 VPN 确认 + OpenVPN Connect IPv6 环回禁行兼容） | **[claude-care-oss-v1.0.1-rc4.7-windows.zip](https://github.com/s1275338747-cloud/claude-care-oss/releases/download/v1.0.1-rc4.7/claude-care-oss-v1.0.1-rc4.7-windows.zip)** | `windows/0-check-and-optimize.bat` |
 
 ## 下载 V1.0 源码
 
@@ -62,7 +62,7 @@ Mac 上若 Claude 已打开，请先保存并按 ⌘Q 退出，工作台会继�
 
 ## 双击打开图形控制台
 
-**Windows 首次启动。** 体检可以在没有 `nodes.json` 时完成，此时工作台使用示例文件检查配置语法。要启动隔离，可在「配置与隔离」检测并验证可用代理（HTTP/SOCKS5 或五种节点协议）；若本机未配置代理但已连接可识别的 IPv4 全隧道 VPN，也可直接复用该活动 VPN 启动桌面隔离（`1.0.1-rc4.6` 起支持通用第三方全隧道 VPN：自动识别虚拟隧道驱动与活跃 TCP 外层连接，对于保留唯一物理 `/32` 服务器路由的 UDP 第三方 VPN 如 OpenVPN / WireGuard，可在点击「启动桌面隔离」时按页面提示核对并确认服务器 IP 后接管；尚待 Windows 真机实机验收）。找到可用连接或全隧道 VPN 后，保存工作，从系统托盘完全退出 Claude，再点「启动桌面隔离」并按 UAC 提示授权。工作台会在 TUN 就绪后重新打开 Claude。看到 `READY — Windows TUN 在线，normal` 说明本轮已启动，防泄漏结果仍需执行「10 秒断线验收」。
+**Windows 首次启动。** 体检可以在没有 `nodes.json` 时完成，此时工作台使用示例文件检查配置语法。要启动隔离，可在「配置与隔离」检测并验证可用代理（HTTP/SOCKS5 或五种节点协议）；若本机未配置代理但已连接可识别的 IPv4 全隧道 VPN，也可直接复用该活动 VPN 启动桌面隔离（`1.0.1-rc4.7` 起进一步兼容 OpenVPN Connect 等在系统 Loopback 安装 `2000::/4` / `3000::/4` 禁行路由的通用第三方全隧道 VPN，收紧 TCP 进程归属并在启动前核对/确认物理网关保留的公网 `/32` 服务器例外（最多 8 条）及具体阻断原因；尚待 Windows 真机复测验收）。找到可用连接或全隧道 VPN 后，保存工作，从系统托盘完全退出 Claude，再点「启动桌面隔离」并按 UAC 提示授权。工作台会在 TUN 就绪后重新打开 Claude。看到 `READY — Windows TUN 在线，normal` 说明本轮已启动，防泄漏结果仍需执行「10 秒断线验收」。
 
 在 macOS 打开 `macos/0-体检与一键优化.command`，在 Windows 打开 `windows/0-check-and-optimize.bat`。编号入口会共用当前分发目录下的同一个本机控制台。页面只在回环接口监听。首次打开会在本机自动预览配置差异。桌面图标也可指向任意编号入口。工作台使用「Claude Care OSS」文字标识，页面和样式随源码分发。
 
@@ -95,7 +95,7 @@ macOS 也可在手动控制面板保留长期隔离会话，Windows 目前使用
 
 首次对照失败即阻止建立项目 TUN。部分超时或连接重置容许普通用户补测，以区分两种运行身份的现象。补测成功仍保留首次失败。证书错误、VPN 身份丢失或出口不符时直接结束启动。页面把本轮收据与历史报告分开展示。云端目标查询、十秒拒绝窗口和停止恢复各有独立结果。
 
-- **准入条件。** 支持能够核实内外层归属的 IPv4 全隧道布局（两条 IPv4 /1 路由、外层服务器有物理主机路由，公网 IPv6 已受拒绝路由约束）。程序按实况选择新 TUN 的地址，并核对路由冲突。分流 VPN、多外层路径或无法归属的套接字会导致预检停止。
+- **准入条件。** 支持能够核实内外层归属的 IPv4 全隧道布局（两条 IPv4 /1 路由、外层服务器有物理主机路由，公网 IPv6 已受 `lo0` 拒绝路由约束或已核实本机无活跃 IPv6 默认及公网路由）。程序按实况选择新 TUN 的地址，并核对路由冲突。分流 VPN、多外层路径或无法归属的套接字会导致预检停止。
 - **两个隧道怎样共存。** 实验模式把保留地址段 `0.0.0.0/8` 留给系统，以便 macOS 为绑定原 VPN 的连接查找路由。其余 IPv4 使用比原 VPN 两条 /1 更具体的前缀。启动前和接管后都检查原 VPN 的两条 /1、零地址以及这两半各一个未缓存公网目标的接口选路。随后对照普通连接和绑定原 VPN 的代理连接实际取得的 HTTPS 出口。[Darwin 作用域路由查找](https://github.com/apple-oss-distributions/xnu/blob/f6217f891ac0bb64f3d375211650a4c1ff8ca1ea/bsd/net/route.c) · [sing-tun 的 Darwin 路由前缀](https://github.com/SagerNet/sing-tun/blob/v0.7.3/tun_rules.go#L103-L140)
 - **受保护范围。** Claude 进入项目 TUN 的公网 IPv4/TCP 交给临时代理。代理绑定原隧道的接口索引及 IPv4 源地址，并核对接口名称和世代。进入该 TUN 的 Claude UDP 和公网 IPv6 会被拒绝。DNS 劫持与代理域名解析使用经过绑定隧道的 DoH。被劫持的共享查询同样使用该解析服务，企业内网或分域 DNS 可能受影响。
 - **物理路由例外。** 系统中更具体的本地网段路由及 VPN 外层服务器主机路由继续生效。直接访问这些目的地、其他进程代发、显式绑定物理网卡的流量可能绕过项目 TUN。

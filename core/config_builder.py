@@ -198,6 +198,20 @@ def _routes(family):
     return routes
 
 
+def _confirm_no_ipv6_egress():
+    """Verify macOS has no active IPv6 default or public route on pure-IPv4 networks."""
+    for target in ("default", "2606:4700:4700::1111"):
+        try:
+            result = subprocess.run(
+                ["/sbin/route", "-n", "get", "-inet6", target],
+                capture_output=True, text=True, env={**os.environ, "LC_ALL": "C"}, timeout=5,
+            )
+        except (OSError, subprocess.SubprocessError) as exc:
+            raise ValueError("无法确认纯 IPv4 环境不存在公网 IPv6 路由") from exc
+        if result.returncode == 0 or not re.search(r"not in table|not found|unreachable", result.stderr, re.I):
+            raise ValueError("此实验仅支持现有 VPN 已拒绝或不存在公网 IPv6 路由的网络布局")
+
+
 def _layout(vpn, v4, v6):
     halves = set(ipaddress.ip_network("0.0.0.0/0").subnets())
     actual = {n for n, iface, flags in v4 if n in halves and iface == vpn and "R" not in flags}
@@ -216,6 +230,8 @@ def _layout(vpn, v4, v6):
         escapes.add(str(n.network_address))
     if not 1 <= len(escapes) <= 8:
         raise ValueError("未能确认已有 VPN 经物理口的专用主机路由")
+    if any(n.prefixlen <= 1 and "R" not in flags and "B" not in flags for n, _, flags in v6):
+        raise ValueError("此实验仅支持现有 VPN 已拒绝公网 IPv6 的网络布局")
     covered = []
     for n, iface, flags in v6:
         if not n.prefixlen:
@@ -229,8 +245,11 @@ def _layout(vpn, v4, v6):
             if not n.subnet_of(_V6_PUBLIC) or n.prefixlen > 4 or iface != "lo0" or "R" not in flags:
                 raise ValueError("此实验仅支持现有 VPN 已拒绝公网 IPv6 的网络布局")
             covered.append(n)
-    if list(ipaddress.collapse_addresses(covered)) != [_V6_PUBLIC]:
-        raise ValueError("无法验证现有公网 IPv6 拒绝路由")
+    if covered:
+        if list(ipaddress.collapse_addresses(covered)) != [_V6_PUBLIC]:
+            raise ValueError("无法验证现有公网 IPv6 拒绝路由")
+    else:
+        _confirm_no_ipv6_egress()
     return physical, escapes
 
 

@@ -828,6 +828,16 @@ class VpnOverlayTests(unittest.TestCase):
             cfg._layout("utun7", self.v4, self.v6[1:])
         with self.assertRaises(ValueError):
             cfg._layout("utun7", self.v4, self.v6 + [(ipaddress.ip_network("2001:db8::/48"), "en2", "UGSc")])
+        with self.assertRaises(ValueError):
+            cfg._layout("utun7", self.v4, [(ipaddress.ip_network("::/0"), "en2", "UGSc")])
+        no_v6 = subprocess.CompletedProcess([], 1, "", "route: writing to routing socket: not in table\n")
+        with patch.object(cfg.subprocess, "run", return_value=no_v6) as probe:
+            self.assertEqual(cfg._layout("utun7", self.v4, [(ipaddress.ip_network("fe80::/64"), "en2", "UC")]),
+                             ("en2", {cfg.DOH_IP}))
+        self.assertEqual(probe.call_count, 2)
+        active_v6 = subprocess.CompletedProcess([], 0, "interface: en2\n", "")
+        with patch.object(cfg.subprocess, "run", return_value=active_v6), self.assertRaises(ValueError):
+            cfg._layout("utun7", self.v4, [(ipaddress.ip_network("fe80::/64"), "en2", "UC")])
         occupied = [(ipaddress.ip_network("172.16.0.0/12"), "en2", "UGS")]
         self.assertEqual(cfg._tun_address(["172.19.0.1/30", "10.242.203.1/30"], occupied), "10.242.203.1/30")
         with self.assertRaises(ValueError):
