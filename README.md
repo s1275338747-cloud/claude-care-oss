@@ -12,7 +12,14 @@ Mac 上若 Claude 已打开，请先保存并按 ⌘Q 退出，工作台会继�
 
 现有代理和绕过设置会列在保留项中。若发现 Claude 配置显式关闭 TLS 证书校验，可核对字段后点一次「授权并执行本次方案」。工具在本机备份、修复并读回核验；无差异时无需授权。已有 VPN 即使没有代理端口，也可以完成这部分。
 
-工作台分别显示连接识别、配置优化、隔离会话和断线验收结果。Windows 当前可通过已验证的代理节点启动实验性桌面隔离；当未配置独立代理且本机已连接可验证的 IPv4 全隧道 VPN 时，也可读取并复用该活动 VPN 启动隔离（尚待 Windows 真机实机断线验收）。只有无法确认外层传输或分流布局的场景，页面会显示已知信息以及未验证的部分。下方 GitHub 下载链接指向已发布的 V1.0。
+工作台分别显示连接识别、配置优化、隔离会话和断线验收结果。Windows 通用版可通过已验证的代理节点启动隔离，也可复用系统自带 VPN 或第三方全隧道 VPN（如 OpenVPN / WireGuard / Mullvad 等；尚待 Windows 真机实机验收）。只有无法确认外层传输或分流布局的场景，页面会显示已知信息以及未验证的部分。
+
+### 下载双端通用预发布包（1.0.1-rc4.6）
+
+| 选择系统 | 压缩包 | 解压后双击 |
+| --- | --- | --- |
+| **macOS 通用版**（保留脚本执行权限 + 下载目录自动落盘） | **[claude-care-oss-v1.0.1-rc4.6-macos.zip](https://github.com/s1275338747-cloud/claude-care-oss/releases/download/v1.0.1-rc4.6/claude-care-oss-v1.0.1-rc4.6-macos.zip)** | `macos/0-体检与一键优化.command` |
+| **Windows 通用版**（支持代理节点 + 通用全隧道 VPN 确认） | **[claude-care-oss-v1.0.1-rc4.6-windows.zip](https://github.com/s1275338747-cloud/claude-care-oss/releases/download/v1.0.1-rc4.6/claude-care-oss-v1.0.1-rc4.6-windows.zip)** | `windows/0-check-and-optimize.bat` |
 
 ## 下载 V1.0 源码
 

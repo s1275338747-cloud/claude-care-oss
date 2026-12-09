@@ -99,21 +99,21 @@ def build_releases(root: Path = ROOT, out_dir: Path | None = None) -> tuple[Path
     files = collect_release_files(root)
     target_dir = out_dir or (root.parent / "dist")
     mac_zip = target_dir / f"claude-care-oss-v{version}-macos.zip"
-    src_zip = target_dir / f"claude-care-oss-v{version}.zip"
+    win_zip = target_dir / f"claude-care-oss-v{version}-windows.zip"
     write_release_zip(root, mac_zip, files, unix_perms=True)
-    write_release_zip(root, src_zip, files, unix_perms=False)
+    write_release_zip(root, win_zip, files, unix_perms=False)
     verify_archive(mac_zip, require_macos_exec=True)
-    verify_archive(src_zip, require_macos_exec=False)
-    return mac_zip, src_zip
+    verify_archive(win_zip, require_macos_exec=False)
+    return mac_zip, win_zip
 
 
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description="Build clean Claude Care OSS release ZIP packages.")
     parser.add_argument("--out", type=Path, default=None, help="Output directory (defaults to ../dist)")
     args = parser.parse_args(argv)
-    mac_zip, src_zip = build_releases(ROOT, args.out)
-    print(f"Verified macOS release:  {mac_zip}")
-    print(f"Verified source release: {src_zip}")
+    mac_zip, win_zip = build_releases(ROOT, args.out)
+    print(f"Verified macOS release:   {mac_zip}")
+    print(f"Verified Windows release: {win_zip}")
     return 0
 
 
