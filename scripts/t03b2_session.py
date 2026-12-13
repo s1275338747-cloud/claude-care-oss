@@ -187,6 +187,9 @@ def preflight(port=None, root=ROOT, claude=CLAUDE_APP, assets=TEST_ASSETS, run=_
         checks.append({"name": name, "ok": bool(ok), "detail": str(detail)})
 
     add("python", sys.version_info >= (3, 9), sys.version.split()[0])
+    if run is _run and sys.platform != "darwin":
+        add("platform", False, "此实验脚本依赖 macOS 的 Claude.app、进程和选路工具")
+        return {"ok": False, "checks": checks}
     core = Path(root) / "bin" / "sing-box"
     add("core_binary", core.is_file() and os.access(core, os.X_OK), str(core))
     if core.is_file():
@@ -436,6 +439,9 @@ def main(argv=None):
         mode = mode_of(args.auth, args.no_auth)
     except HarnessError as exc:
         print(f"FAIL — {exc}", file=sys.stderr)
+        return 2
+    if sys.platform != "darwin":
+        print("此实验脚本仅支持 macOS", file=sys.stderr)
         return 2
     try:
         run_session(mode, args.window)

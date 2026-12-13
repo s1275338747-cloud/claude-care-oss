@@ -188,11 +188,10 @@ def claim_port(port):
 
 
 def assign_port(*, attempts=16):
-    """Ask the kernel for a free loopback port and confirm it is still free."""
+    """Choose within the default grant, regardless of the OS ephemeral range."""
+    low, high = auth.Authorization.port_min, auth.Authorization.port_max
     for _ in range(attempts):
-        with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as probe:
-            probe.bind((cfg.LOOPBACK, 0))
-            port = probe.getsockname()[1]
+        port = low + secrets.randbelow(high - low + 1)
         if port_free(port):
             return port
     raise PortConflict("未能取得可用的本地回环端口")
@@ -443,8 +442,11 @@ class _WatchdogChild:
         if self.handle.alive():
             return "running"
         port = getattr(self.handle, "port", None)
-        if port is not None and port_listener_pid(port) == self.pid:
-            return "unconfirmed"
+        if port is not None:
+            owner = port_listener_pid(port)
+            if owner == self.pid or (owner is None and not port_free(port)):
+                # Missing ownership tools cannot prove that a busy port was released.
+                return "unconfirmed"
         return "exited"
 
     def poll(self):

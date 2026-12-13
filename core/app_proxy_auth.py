@@ -216,6 +216,8 @@ def load(path):
         raise AuthorizationError("missing_authorization", "授权文件必须是普通文件")
     if info.st_size > 8192:
         raise AuthorizationError("missing_authorization", "授权文件过大")
+    if os.name != "posix":
+        raise AuthorizationError("missing_authorization", "实验代理授权文件需要 POSIX 属主及权限校验")
     if stat.S_IMODE(info.st_mode) & 0o077:
         raise AuthorizationError("missing_authorization", "授权文件权限必须为 0600")
     if info.st_uid != os.getuid():

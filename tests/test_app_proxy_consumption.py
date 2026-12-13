@@ -11,6 +11,10 @@ CORE = Path(__file__).resolve().parents[1] / "core"
 sys.path.insert(0, str(CORE))
 
 import app_proxy_consumption as store_mod
+if __package__:
+    from .proxy_fixtures import FixtureStore
+else:
+    from proxy_fixtures import FixtureStore
 
 
 class ConsumptionTests(unittest.TestCase):
@@ -20,7 +24,14 @@ class ConsumptionTests(unittest.TestCase):
         self.addCleanup(self.temp.cleanup)
         self.root = Path(self.temp.name).resolve()
         self.directory = self.root / "consumed"
-        self.store = store_mod.ConsumptionStore(self.directory)
+        self.store = FixtureStore(self.directory)
+
+    @unittest.skipIf(os.name == "posix", "requires a host without POSIX permissions")
+    def test_unsupported_permissions_cannot_consume_an_authorization(self):
+        with self.assertRaises(store_mod.ConsumptionError) as caught:
+            store_mod.ConsumptionStore(self.directory).consume("auth-demo", session_id="one")
+        self.assertEqual(caught.exception.code, "record_path_unsafe")
+        self.assertFalse(self.directory.exists())
 
     def test_first_claim_wins_and_the_second_is_refused(self):
         record = self.store.consume("auth-fixture-1", session_id="session-a")
@@ -32,7 +43,7 @@ class ConsumptionTests(unittest.TestCase):
 
     def test_claim_survives_a_new_store_instance(self):
         self.store.consume("auth-fixture-2", session_id="session-a")
-        restarted = store_mod.ConsumptionStore(self.directory)
+        restarted = FixtureStore(self.directory)
         self.assertEqual(restarted.state("auth-fixture-2"), "consumed")
         with self.assertRaises(store_mod.ConsumptionError):
             restarted.consume("auth-fixture-2", session_id="session-c")
@@ -41,25 +52,27 @@ class ConsumptionTests(unittest.TestCase):
         self.store.consume("auth-fixture-3", session_id="session-a")
         code = (
             "import sys; sys.path.insert(0, %r);"
-            "import app_proxy_consumption as m;"
-            "s = m.ConsumptionStore(%r);"
+            "sys.path.insert(0, %r);"
+            "from proxy_fixtures import FixtureStore;"
+            "s = FixtureStore(%r);"
             "s.consume('auth-fixture-3', session_id='other-process')\n"
-        ) % (str(CORE), str(self.directory))
-        result = subprocess.run([sys.executable, "-E", "-c", code], capture_output=True,
-                                text=True, timeout=30)
+        ) % (str(CORE), str(CORE.parent / "tests"), str(self.directory))
+        result = subprocess.run([sys.executable, "-E", "-X", "utf8", "-c", code], capture_output=True,
+                                encoding="utf-8", timeout=30)
         self.assertNotEqual(result.returncode, 0)
         self.assertIn("already_consumed", result.stderr)
 
     def test_two_processes_racing_have_exactly_one_winner(self):
         code = (
             "import sys; sys.path.insert(0, %r);"
-            "import app_proxy_consumption as m;"
-            "s = m.ConsumptionStore(%r);"
+            "sys.path.insert(0, %r);"
+            "from proxy_fixtures import FixtureStore;"
+            "s = FixtureStore(%r);"
             "s.consume('auth-race', session_id=sys.argv[1]);"
             "print('won')\n"
-        ) % (str(CORE), str(self.directory))
-        procs = [subprocess.Popen([sys.executable, "-E", "-c", code, f"p{i}"],
-                                  stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+        ) % (str(CORE), str(CORE.parent / "tests"), str(self.directory))
+        procs = [subprocess.Popen([sys.executable, "-E", "-X", "utf8", "-c", code, f"p{i}"],
+                                  stdout=subprocess.PIPE, stderr=subprocess.PIPE, encoding="utf-8")
                  for i in range(4)]
         results = []
         for proc in procs:
@@ -94,6 +107,7 @@ class ConsumptionTests(unittest.TestCase):
         self.assertNotIn("escape", path.name)
         self.assertEqual(len(path.stem), 64)
 
+    @unittest.skipUnless(os.name == "posix", "requires POSIX mode bits")
     def test_world_readable_directory_is_refused(self):
         self.directory.mkdir(parents=True, exist_ok=True)
         os.chmod(self.directory, 0o755)
@@ -121,6 +135,7 @@ class ConsumptionTests(unittest.TestCase):
             self.store.state("auth-fixture-8")
         self.assertEqual(caught.exception.code, "record_invalid")
 
+    @unittest.skipUnless(os.name == "posix", "requires POSIX directory write permissions")
     def test_unwritable_directory_blocks_the_claim(self):
         self.directory.mkdir(parents=True)
         os.chmod(self.directory, 0o500)

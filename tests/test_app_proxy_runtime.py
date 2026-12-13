@@ -14,6 +14,10 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "core"))
 import app_proxy_auth as auth
 import app_proxy_config as cfg
 import app_proxy_runtime as proto
+if __package__:
+    from .proxy_fixtures import FixtureStore
+else:
+    from proxy_fixtures import FixtureStore
 
 Identity = namedtuple("Identity", "name index address generation")
 IDENTITY = Identity("utun7", 23, "10.8.0.6", 412)
@@ -55,7 +59,7 @@ def make_session(prototype, storage, **kwargs):
     """Build a session wired to a temp consumption store and fake identity check."""
     kwargs.setdefault("verify_identity", keep_identity)
     kwargs.setdefault("timer_factory", FakeTimer)
-    kwargs.setdefault("consumption", proto.consumption_mod.ConsumptionStore(Path(storage)))
+    kwargs.setdefault("consumption", FixtureStore(Path(storage)))
     return proto.Session(prototype, **kwargs)
 
 
@@ -140,7 +144,19 @@ class PortTests(unittest.TestCase):
     def test_assigned_port_is_free(self):
         port = proto.assign_port()
         self.assertTrue(proto.port_free(port))
-        self.assertGreaterEqual(port, 1024)
+        self.assertGreaterEqual(port, auth.Authorization.port_min)
+        self.assertLessEqual(port, auth.Authorization.port_max)
+
+    def test_automatic_port_respects_grant_and_retries_busy_ports(self):
+        low, high = auth.Authorization.port_min, auth.Authorization.port_max
+        with patch.object(proto.secrets, "randbelow", side_effect=[0, high - low]) as choose, \
+                patch.object(proto, "port_free", side_effect=[False, True]) as probe:
+            self.assertEqual(proto.assign_port(attempts=2), high)
+        choose.assert_called_with(high - low + 1)
+        self.assertEqual([c.args[0] for c in probe.call_args_list], [low, high])
+        with patch.object(proto, "port_free", return_value=False):
+            with self.assertRaises(proto.PortConflict):
+                proto.assign_port(attempts=2)
 
 
 class PrepareTests(unittest.TestCase):
@@ -156,6 +172,7 @@ class PrepareTests(unittest.TestCase):
         path.chmod(0o755)
         return path
 
+    @unittest.skipUnless(os.name == "posix", "requires an executable /bin/sh fixture")
     def test_prepare_builds_validates_and_checks_without_starting(self):
         exe = self.stub('if [ "$1" = "check" ]; then exit 0; fi\n'
                         'if [ "$1" = "version" ]; then echo "sing-box version 1.12.0-rc.1"; exit 0; fi\n'
@@ -174,9 +191,27 @@ class PrepareTests(unittest.TestCase):
         self.assertNotIn(prototype.password, str(prototype.report()))
 
     def test_failed_syntax_check_blocks_preparation(self):
-        exe = self.stub('if [ "$1" = "check" ]; then echo "invalid" >&2; exit 1; fi\nexit 0\n')
-        with self.assertRaises(cfg.ConfigurationError):
-            proto.prepare(identity=IDENTITY, exe=exe, check=True, folder=self.root)
+        if os.name == "posix":
+            exe = self.stub('if [ "$1" = "check" ]; then echo "invalid" >&2; exit 1; fi\nexit 0\n')
+            with self.assertRaisesRegex(cfg.ConfigurationError, "check 未通过"):
+                proto.prepare(identity=IDENTITY, exe=exe, check=True, folder=self.root)
+            return
+        with patch.object(proto.subprocess, "run", return_value=proto.subprocess.CompletedProcess([], 1)) as run:
+            with self.assertRaisesRegex(cfg.ConfigurationError, "check 未通过"):
+                proto.prepare(identity=IDENTITY, exe=self.root / "fixture", check=True, folder=self.root)
+        self.assertEqual(run.call_args.args[0][1:3], ["check", "-c"])
+
+    @unittest.skipIf(os.name == "posix", "requires a host without POSIX permissions")
+    def test_syntax_alone_cannot_approve_a_windows_prototype(self):
+        exe = self.root / "fixture.exe"
+        exe.write_bytes(b"fixture")
+        with patch.object(proto.subprocess, "run", return_value=proto.subprocess.CompletedProcess([], 0)) as run:
+            prototype = proto.prepare(identity=IDENTITY, exe=exe, check=True, folder=self.root)
+        self.assertEqual(run.call_count, 1)
+        self.assertEqual(run.call_args.args[0][1:3], ["check", "-c"])
+        self.assertTrue(prototype.checked)
+        self.assertIsNone(prototype.core_identity)
+        self.assertEqual(proto.dependency_report(exe)["state"], proto.STATE_INTEGRITY_UNVERIFIED)
 
     def test_prepare_without_core_still_produces_a_reviewable_plan(self):
         prototype = proto.prepare(identity=IDENTITY, exe=None, check=False)
@@ -288,8 +323,9 @@ class SessionTests(unittest.TestCase):
         self.assertTrue(status["authorization"]["consumed"])
         self.assertIsNotNone(status["remaining_seconds"])
         self.assertTrue(config_path.exists())
-        self.assertEqual(oct(workspace.stat().st_mode)[-3:], "700")
-        self.assertEqual(oct(config_path.stat().st_mode)[-3:], "600")
+        if os.name == "posix":
+            self.assertEqual(oct(workspace.stat().st_mode)[-3:], "700")
+            self.assertEqual(oct(config_path.stat().st_mode)[-3:], "600")
 
         result = session.stop()
         self.assertTrue(result["reclaimed"])
@@ -521,6 +557,13 @@ class DependencyTests(unittest.TestCase):
         self.assertIsNone(report["sha256"])
         self.assertFalse(report["install_authorized"])
 
+    def test_version_policy_is_platform_independent(self):
+        self.assertEqual(proto.core_state("1.12.12"), proto.STATE_VERIFIED)
+        self.assertEqual(proto.core_state("1.12.3"), proto.STATE_COMPATIBLE)
+        self.assertEqual(proto.core_state("1.14.0"), proto.STATE_VERSION_UNVERIFIED)
+        self.assertEqual(proto.core_state("1.11.9"), proto.STATE_VERSION_UNVERIFIED)
+
+    @unittest.skipUnless(os.name == "posix", "requires an executable /bin/sh fixture")
     def test_versions_are_classified_against_the_audited_target(self):
         cases = {"1.12.12": proto.STATE_VERIFIED, "1.12.3": proto.STATE_COMPATIBLE,
                  "1.14.0": proto.STATE_VERSION_UNVERIFIED, "1.11.9": proto.STATE_VERSION_UNVERIFIED}
@@ -531,6 +574,7 @@ class DependencyTests(unittest.TestCase):
                 self.assertEqual(report["version"], version)
                 self.assertEqual(report["target"], "1.12.12")
 
+    @unittest.skipUnless(os.name == "posix", "requires an executable /bin/sh fixture")
     def test_local_hash_is_recorded_and_differs_from_package_digest(self):
         report = proto.dependency_report(self.stub("1.12.12"))
         self.assertEqual(len(report["sha256"]), 64)
@@ -926,6 +970,13 @@ class OrphanStatusTests(unittest.TestCase):
         self.prototype = verified(proto.prepare(identity=IDENTITY, exe=self.root / "sing-box",
                                                 check=False, username="fixture-user",
                                                 password="fixture-pass"))
+
+    def test_busy_port_with_unknown_owner_is_not_proof_of_exit(self):
+        child = proto._WatchdogChild(self.DeadHandle(51234), 4242)
+        with patch.object(proto, "port_listener_pid", return_value=None), \
+                patch.object(proto, "port_free", side_effect=[False, True]):
+            self.assertEqual(child.state(), "unconfirmed")
+            self.assertEqual(child.state(), "exited")
 
     def test_status_is_unconfirmed_while_orphan_holds_the_port(self):
         import socket

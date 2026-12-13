@@ -110,6 +110,7 @@ class OrphanTests(unittest.TestCase):
         self.assertIn("退出码 1", error)
 
 
+@unittest.skipUnless(os.name == "posix", "real watchdog uses POSIX pass_fds and signals")
 class IntegrationTests(unittest.TestCase):
     """Real process lifecycle with a harmless, non-networking dummy core."""
 
@@ -303,20 +304,20 @@ class VpnMonitoringTests(unittest.TestCase):
 
     def test_partial_vpn_arguments_are_rejected(self):
         result = subprocess.run(
-            [sys.executable, "-I", "-B", str(Path(wd.__file__)),
+            [sys.executable, "-I", "-B", "-X", "utf8", str(Path(wd.__file__)),
              "--cmd-fd", "0", "--status-fd", "1", "--core", str(self.core),
              "--port", "50000", "--vpn-name", "utun4"],
-            capture_output=True, text=True, timeout=20)
+            capture_output=True, encoding="utf-8", timeout=20)
         self.assertEqual(result.returncode, 2)
         self.assertIn("成组", result.stderr)
 
     def test_non_integer_generation_is_rejected(self):
         result = subprocess.run(
-            [sys.executable, "-I", "-B", str(Path(wd.__file__)),
+            [sys.executable, "-I", "-B", "-X", "utf8", str(Path(wd.__file__)),
              "--cmd-fd", "0", "--status-fd", "1", "--core", str(self.core),
              "--port", "50000", "--vpn-name", "utun4",
              "--vpn-address", "10.0.0.1", "--vpn-generation", "abc"],
-            capture_output=True, text=True, timeout=20)
+            capture_output=True, encoding="utf-8", timeout=20)
         self.assertEqual(result.returncode, 2)
         self.assertIn("整数", result.stderr)
 
@@ -490,6 +491,7 @@ class ListenerLivenessTests(unittest.TestCase):
         self.assertNotIn("port_unavailable", self.reasons(dog))
         self.assertIn("duration_exceeded", self.reasons(dog))
 
+    @unittest.skipUnless(os.name == "posix", "requires POSIX pipe transport")
     def test_check_port_is_forwarded_to_the_watchdog_process(self):
         recorded = {}
 
@@ -504,6 +506,15 @@ class ListenerLivenessTests(unittest.TestCase):
         handle.close()
         self.assertIn("--check-port", recorded["argv"])
 
+    @unittest.skipIf(os.name == "posix", "requires a host without POSIX descriptors")
+    def test_unsupported_watchdog_fails_before_opening_pipes(self):
+        handle = wd.WatchdogHandle(core_argv=[self.CORE], core_path=self.CORE, port=51234)
+        with patch.object(wd.os, "pipe", side_effect=AssertionError("must not allocate pipes")):
+            with self.assertRaisesRegex(wd.WatchdogError, "POSIX"):
+                handle.spawn()
+        self.assertIsNone(handle.child)
+
+    @unittest.skipUnless(os.name == "posix", "requires POSIX pipe transport")
     def test_close_releases_pipes_and_reaps_the_watchdog(self):
         """会话残留：句柄关闭后不得留下打开的管道或未回收的子进程。"""
         handle = wd.WatchdogHandle(core_argv=[self.CORE, "run"], core_path=self.CORE,

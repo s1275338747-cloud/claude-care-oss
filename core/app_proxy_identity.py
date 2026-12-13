@@ -52,11 +52,15 @@ def _sha256(path):
 
 
 def _reject_unsafe(info, path, *, uid=None):
+    if os.name != "posix":
+        raise IdentityError("实验代理需要 POSIX 属主及可执行权限校验")
+    if uid is None:
+        uid = os.getuid()
     if not stat.S_ISREG(info.st_mode):
         raise IdentityError(f"核心不是普通文件：{path}")
     if not info.st_mode & stat.S_IXUSR:
         raise IdentityError(f"核心没有可执行权限：{path}")
-    if uid is not None and info.st_uid != uid:
+    if info.st_uid != uid:
         raise IdentityError(f"核心属主不是当前用户：{path}")
     if info.st_mode & (stat.S_IWGRP | stat.S_IWOTH):
         raise IdentityError(f"核心对组或其他用户可写，拒绝使用：{path}")
@@ -77,7 +81,7 @@ def read(path, *, version_reader, package_sha256=None, uid=None, architecture="u
         info = resolved.stat()
     except OSError as exc:
         raise IdentityError(f"核心无法读取：{resolved}（{exc}）") from None
-    _reject_unsafe(info, resolved, uid=os.getuid() if uid is None else uid)
+    _reject_unsafe(info, resolved, uid=uid)
     version = version_reader(resolved)
     if not isinstance(version, str) or not version:
         raise IdentityError("无法读取核心版本")

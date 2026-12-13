@@ -33,8 +33,8 @@ class IsolationGateTests(unittest.TestCase):
     def test_entry_point_refuses_real_launch_without_side_effects(self):
         for command in ("start", "claude"):
             with self.subTest(command=command):
-                result = subprocess.run([sys.executable, "-E", str(ROOT / "scripts" / "proto_app_proxy.py"), command],
-                                        cwd=str(ROOT), capture_output=True, text=True, timeout=30)
+                result = subprocess.run([sys.executable, "-E", "-X", "utf8", str(ROOT / "scripts" / "proto_app_proxy.py"), command],
+                                        cwd=str(ROOT), capture_output=True, encoding="utf-8", timeout=30)
                 self.assertEqual(result.returncode, 2)
                 self.assertIn("第一审批节点", result.stderr)
 

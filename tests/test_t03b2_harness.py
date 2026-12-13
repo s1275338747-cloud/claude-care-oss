@@ -189,7 +189,11 @@ class CliTests(unittest.TestCase):
                 code = harness.main(["--preflight", "--json-out", str(out), "--auth"])
             payload = json.loads(out.read_text(encoding="utf-8"))
             self.assertEqual(sorted(payload), ["preflight"])
-            self.assertIn(code, (0, 1))
+            self.assertEqual(code, 0 if payload["preflight"]["ok"] else 1)
+            if sys.platform != "darwin":
+                self.assertEqual(code, 1)
+                self.assertIn("platform", [item["name"] for item in payload["preflight"]["checks"]
+                                           if not item["ok"]])
 
     def test_two_modes_are_refused(self):
         """互斥参数在 argparse 层就退出 2，绝不落进“默认选一个”。"""

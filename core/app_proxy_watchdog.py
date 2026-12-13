@@ -389,6 +389,8 @@ class WatchdogHandle:
         self._buffer = b""
 
     def spawn(self):
+        if os.name != "posix":
+            raise WatchdogError("实验代理看门狗需要 POSIX 文件描述符传递")
         cmd_r, cmd_w = os.pipe()
         status_r, status_w = os.pipe()
         argv = [sys.executable, "-I", "-B", self._script,

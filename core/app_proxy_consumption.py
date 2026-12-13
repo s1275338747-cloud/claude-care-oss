@@ -13,6 +13,7 @@ import hashlib
 import json
 import os
 import stat
+import sys
 from pathlib import Path
 
 MAX_RECORD_BYTES = 4096
@@ -28,7 +29,7 @@ class ConsumptionError(RuntimeError):
 
 def default_directory():
     home = Path.home()
-    if os.uname().sysname == "Darwin":
+    if sys.platform == "darwin":
         return home / "Library" / "Application Support" / "ClaudeCareOSS" / "consumed"
     return home / ".local" / "state" / "claude-care-oss" / "consumed"
 
@@ -42,11 +43,14 @@ class ConsumptionStore:
         return self._directory
 
     def _ensure(self):
+        if os.name != "posix":
+            raise ConsumptionError("record_path_unsafe", "实验代理需要 POSIX 用户和目录权限校验")
         directory = self._directory
         try:
             info = directory.lstat()
         except FileNotFoundError:
-            directory.mkdir(parents=True, mode=0o700)
+            # Another claimant can create the directory between lstat and mkdir.
+            directory.mkdir(parents=True, mode=0o700, exist_ok=True)
             info = directory.lstat()
         except OSError as exc:
             raise ConsumptionError("record_unavailable", str(exc)) from None

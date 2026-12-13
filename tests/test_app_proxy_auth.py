@@ -143,8 +143,12 @@ class LoadTests(unittest.TestCase):
         os.chmod(path, mode)
         return path
 
-    def test_user_authored_grant_is_accepted(self):
+    def test_user_authored_grant_requires_verifiable_file_permissions(self):
         path = self.write({**GRANT, "allowed_targets": ["claude.ai"]})
+        if os.name != "posix":
+            with self.assertRaisesRegex(auth.AuthorizationError, "POSIX"):
+                auth.load(path)
+            return
         loaded = auth.load(path)
         self.assertIsInstance(loaded, auth.Authorization)
         self.assertEqual(loaded.allowed_targets, ("claude.ai",))
