@@ -1012,13 +1012,299 @@ class AutomaticAcceptanceTests(unittest.TestCase):
             other.action({"action":"acceptance","confirmed":True,"plan_id":"fixture"})
 
 
+class ProtectedDesktopTests(unittest.TestCase):
+    def test_approval_requires_current_preview_and_private_macos_handle(self):
+        model = runner.DashboardState()
+        model.plan, model.edits = {"id": "plan"}, []
+        request = {"action":"protect", "confirmed":True, "plan_id":"plan"}
+        with patch.object(runner.platform, "system", return_value="Windows"), self.assertRaises(ValueError):
+            model.action(request)
+        with patch.object(runner.platform, "system", return_value="Darwin"), \
+                patch.object(runner.threading, "Thread") as work:
+            with self.assertRaises(ValueError):
+                runner.page_task("protect")
+            for bad in ({"plan_id":"stale"}, {"confirmed":False}, {"network_binding":"other"}):
+                with self.assertRaises(ValueError):
+                    model.action({**request, **bad})
+            model.edits = ["example"]
+            with self.assertRaises(ValueError):
+                model.action(request)
+            work.assert_not_called()
+            model.action({**request, "apply_plan_id":"plan"})
+            work.assert_called_once()
+            self.assertIs(model.start_job, model.job)
+            self.assertIsNotNone(model.use_id)
+
+    def test_normal_exchange_demands_process_node_and_bytes_in_both_directions(self):
+        api = runner.Controller(1, "fixture")
+        good = dict(metadata={"processPath":runner.cfg.APP+"Contents/MacOS/Claude"},
+                    chains=[runner.cfg.NODE], upload=10, download=4)
+        for fields, want in (({},True), ({"metadata":{}},False), ({"chains":["direct"]},False),
+                             ({"download":0},False), ({"upload":True},False)):
+            with patch.object(api,"request",return_value={"connections":[dict(good,**fields)]}):
+                self.assertEqual(api.desktop_exchange(),want)
+
+    def test_user_launcher_requires_a_saved_pass_closed_test_and_one_fresh_signed_app(self):
+        from types import SimpleNamespace
+        from unittest.mock import Mock
+        app = runner.TestDesktop()
+        r = SimpleNamespace(keep_protected=True,persisted_pass=True,test_app_status="closed_owned",
+                            use_phase="opening")
+        with patch.object(app, "preflight") as check, patch.object(runner, "mac_claude_running", return_value=False), \
+                patch.object(runner.time, "time_ns", return_value=10), patch.object(runner.time, "sleep"), \
+                patch.object(runner.subprocess,"Popen",return_value=Mock(pid=120)) as spawn, \
+                patch.object(runner.env,"pid_path",return_value=str(app.executable)):
+            spawn.return_value.poll.return_value=None
+            for key,value in (("keep_protected",False), ("persisted_pass",False), ("test_app_status","owned_wait"),
+                              ("use_phase","blocked")):
+                with patch.object(r,key,value):
+                    self.assertEqual(app.open_for_use(r,20),"unconfirmed")
+            self.assertEqual(app.open_for_use(r,10),"unconfirmed")
+            spawn.assert_not_called()
+            self.assertEqual(app.open_for_use(r,20),"owned")
+            self.assertEqual(app.open_for_use(r,20),"unconfirmed")
+            check.assert_called_once()
+            spawn.assert_called_once()
+            self.assertEqual(spawn.call_args.args[0],[str(app.executable)])
+
+    def test_handoff_rechecks_identity_and_normal_mode_after_new_launch(self):
+        from unittest.mock import Mock
+        for indices,owned,want in (([3,3,3],"owned",True), ([3,3,4],"owned",False),
+                                   ([3,3,3],"unconfirmed",False)):
+            api, vpn = Mock(), Mock()
+            with patch.object(runner.socket,"if_nametoindex",side_effect=indices,create=True), \
+                    patch.object(runner, "mac_claude_running",side_effect=[False, True]), \
+                    patch.object(runner, "private_pipe_reply",return_value={"app":owned}), \
+                    patch.object(runner, "use_event") as events, patch("builtins.print"):
+                self.assertIs(runner.enter_daily_session(api,"test",3,vpn),want)
+                self.assertEqual(events.call_args.args[0],"ready" if want else "failed")
+                self.assertEqual(api.require_mode.call_count, 3 if want else 2)
+                api.drain_claude.assert_called_once()
+
+    def test_fresh_live_signal_and_bound_stop_only(self):
+        from unittest.mock import Mock
+        model=runner.DashboardState()
+        model.job=model.start_job={"status":"running","action":"protect","text":[]}
+        model.session_child, model.session_control, model.active=Mock(), Mock(), True
+        model.use_id="bound"
+        record={"version":runner.VERSION,"workflow":"one_click","kind":"macos_desktop_progress",
+                "checks":{"verify":{"status":"pass"}},"protection":{"started_utc":"now","phase":"ready"}}
+        with patch.object(runner.platform,"system",return_value="Darwin"), \
+                patch.object(model,"_start_receipt_report",return_value=record), \
+                patch.object(runner.threading,"Thread") as send:
+            self.assertIsNone(model.current_use(record))
+            model.observe_use("ready")
+            self.assertEqual(model.current_use(record)["phase"],"ready")
+            self.assertEqual(model.current_use(None)["phase"],"unconfirmed")
+            model.use_seen-=20
+            self.assertEqual(model.current_use(record)["phase"],"unconfirmed")
+            model.observe_use("heartbeat")
+            self.assertEqual(model.current_use(record)["phase"],"ready")
+            model.observe_use("blocked")
+            self.assertEqual(model.current_use(record)["phase"],"blocked")
+            for token in (None,"old"):
+                with self.assertRaises(ValueError):
+                    model.action(dict(action="stop",confirmed=True,protection_id=token))
+            request=dict(action="stop",confirmed=True,protection_id="bound")
+            model.action(request)
+            with self.assertRaises(ValueError):
+                model.action(request)
+            send.assert_called_once()
+            self.assertEqual(model.current_use(record)["phase"],"stopping")
+
+    def test_vpn_checks_between_desktop_polls_do_not_starve_protection(self):
+        """One slow route check must not silence all subsequent full checks."""
+        from unittest.mock import Mock
+        api, child, vpn, channel = Mock(), Mock(), Mock(), Mock()
+        child.poll.return_value = None
+        api.desktop_exchange.return_value = True
+        now = [0.0]
+        beats, checked = [], []
+
+        def advance(seconds):
+            now[0] += seconds
+
+        def desktop():
+            advance(.04)
+            return now[0] < 40
+
+        def overlay(tun):
+            advance(.47)
+            checked.append(now[0])
+
+        def selector(*args):
+            advance(.5)
+            return [], [], []
+
+        def signal(phase):
+            if phase == "heartbeat":
+                self.assertEqual(api.require_mode.call_count, len(checked))
+                self.assertEqual(checked[-1], now[0])
+                beats.append(now[0])
+
+        vpn.check_owner.side_effect = lambda: advance(.06)
+        vpn.check_overlay.side_effect = overlay
+        with patch.object(runner.time, "monotonic", side_effect=lambda: now[0]), \
+                patch.object(runner.socket, "if_nametoindex", return_value=7), \
+                patch.object(runner, "mac_claude_running", side_effect=desktop), \
+                patch.object(runner.select, "select", side_effect=selector), \
+                patch.object(runner, "use_event", side_effect=signal), patch.object(runner, "step_event"):
+            runner.serve(Mock(), child, api, None, "fixture", 7, vpn, channel, protected=True)
+        self.assertEqual(checked, beats)
+        self.assertGreaterEqual(len(beats), 8)
+        self.assertLess(max(b-a for a,b in zip([0]+beats, beats+[now[0]])), 6)
+        api.switch.assert_not_called()
+
+    def test_failed_normal_mode_cannot_refresh_protection(self):
+        from unittest.mock import Mock
+        api, child, vpn, channel = Mock(), Mock(), Mock(), Mock()
+        child.poll.return_value = None
+        api.require_mode.side_effect = RuntimeError("not in normal mode")
+        with patch.object(runner.time, "monotonic", side_effect=range(0, 100, 4)), \
+                patch.object(runner.socket, "if_nametoindex", return_value=7), \
+                patch.object(runner, "mac_claude_running", side_effect=[True, True, False, False]), \
+                patch.object(runner.select, "select", return_value=([], [], [])), \
+                patch.object(runner, "use_event") as signals, patch.object(runner, "step_event"), \
+                patch("builtins.print"):
+            runner.serve(Mock(), child, api, None, "fixture", 7, vpn, channel, protected=True)
+        signals.assert_called_once_with("blocked")
+        api.switch.assert_called_once_with(runner.cfg.TEST)
+        api.drain_claude.assert_called_once()
+
+    def test_no_exit_on_vpn_loss_and_no_force_quit_on_save_prompt(self):
+        from unittest.mock import Mock, MagicMock
+        child, api, vpn, channel = Mock(), Mock(), Mock(), Mock()
+        child.poll.return_value=None
+        peer=MagicMock()
+        peer.makefile.return_value.__enter__.return_value.readline.return_value=b"stop\n"
+        vpn.check_owner.side_effect=RuntimeError("gone")
+        with patch.object(runner,"mac_claude_running",side_effect=[True,True,False,False]), \
+                patch.object(runner,"receive_session_peer",return_value=peer), \
+                patch.object(runner.select,"select",side_effect=[([channel],[],[]),([],[],[])]), \
+                patch.object(runner,"private_pipe_reply",return_value={"app":"owned_wait"}), \
+                patch.object(runner.time,"monotonic",side_effect=range(0,60,3)), \
+                patch.object(runner,"use_event") as signals, patch.object(runner,"step_event"), patch("builtins.print"):
+            self.assertIsNone(runner.serve(Mock(),child,api,None,"test",1,vpn,channel,protected=True))
+        signals.assert_any_call("blocked")
+        api.switch.assert_called_once_with(runner.cfg.TEST)
+        api.drain_claude.assert_called_once()
+        child.terminate.assert_not_called()
+        peer.dup.assert_not_called()
+        self.assertIn(b"FAIL",peer.sendall.call_args.args[0])
+
+    def test_private_stop_requests_owned_quit_before_recovery(self):
+        from unittest.mock import Mock, MagicMock
+        api,child,channel,peer = Mock(),Mock(),Mock(),MagicMock()
+        peer.makefile.return_value.__enter__.return_value.readline.return_value=b"stop\n"
+        child.poll.return_value=None
+        api.desktop_exchange.return_value=True
+        with patch.object(runner,"mac_claude_running",side_effect=[True,False,False]), \
+                patch.object(runner,"receive_session_peer",return_value=peer), \
+                patch.object(runner.select,"select",return_value=([channel],[],[])), \
+                patch.object(runner,"private_pipe_reply",return_value={"app":"closed_owned"}) as ack, \
+                patch.object(runner,"use_event") as signals, patch.object(runner,"step_event") as events, \
+                patch("builtins.print") as log:
+            result=runner.serve(Mock(),child,api,None,"test",1,None,channel,protected=True)
+        log.assert_called_once_with("CC-APP close-use",flush=True)
+        ack.assert_called_once()
+        signals.assert_called_once_with("connected")
+        self.assertIs(result,peer.dup.return_value)
+        events.assert_called_once_with("stop","started")
+        child.terminate.assert_not_called()
+
+    def test_dashboard_holds_controls_from_ready_through_live_progress_and_final(self):
+        from unittest.mock import Mock
+        channel,worker_end,child=Mock(),Mock(),Mock()
+        channel.dup.return_value=contextlib.nullcontext(Mock())
+        worker_end.fileno.return_value=9
+        model=runner.DashboardState()
+        model.job=model.start_job={"action":"protect","text":[],"status":"running","prompt":None}
+        model.use_id="fixture"
+        child.wait.return_value=0
+        with tempfile.TemporaryDirectory() as folder, patch.object(runner,"ROOT",Path(folder).resolve()), \
+                patch.object(runtime,"find_sing_box",return_value="test"), \
+                patch.object(runner.platform,"system",return_value="Darwin"), \
+                patch.object(runner.subprocess,"Popen",return_value=child) as spawn:
+            p=model.logs()/"health-20261207T000000Z-case.json"
+            record=dict(kind="macos_desktop_progress",workflow="one_click",version=runner.VERSION,
+                        protection=dict(phase="ready",started_utc="fixture"),checks={"verify":{"status":"pass"}})
+            p.write_text(json.dumps(record),encoding="utf-8")
+            def lines():
+                yield "READY — fixture"
+                yield "CC-RECEIPT "+p.name
+                self.assertNotIn("protection",model.state()["session"])
+                yield "CC-USE ready"
+                yield "CC-USE heartbeat"
+                state=model.state()
+                self.assertEqual(state["session"]["protection"],dict(phase="ready",id="fixture"))
+                self.assertEqual(state["assessment_scope"],"pending")
+                self.assertEqual(state["job"]["status"],"running")
+                with patch.object(runner,"session_command",return_value=0) as request, \
+                        patch.object(runner,"wait_for_claude_exit",side_effect=AssertionError("manual wait")):
+                    model.run_child("stop",model.job)
+                    self.assertEqual(request.call_args.args[1],"stop")
+                record["kind"]="macos_desktop_execution"
+                record["checks"]["stop"]={"status":"pass"}
+                p.write_text(json.dumps(record),encoding="utf-8")
+                yield "CC-RECEIPT "+p.name
+            child.stdout=Mock()
+            child.stdout.__iter__=lambda _:lines()
+            model.run_page_process("protect",model.job,channel,worker_end)
+            self.assertEqual(spawn.call_args.args[0][-4:],["--page-task","protect","--session-control-fd","9"])
+            self.assertFalse(model.state()["session"]["active"])
+            self.assertNotIn("protection",model.state()["session"])
+            self.assertEqual(model.state()["assessment"]["checks"]["stop"]["status"],"pass")
+            self.assertFalse(any(line.startswith("CC-USE") for line in model.job["text"]))
+
+    def test_real_receipt_pipeline_single_auth_two_distinct_children_and_recovery(self):
+        from unittest.mock import Mock
+        fields = dict.fromkeys(runner.DesktopReceipt.capture_counts, 0)
+        streams = [dict(fields,role=role,captured=1,samples=1,drops=0,control_seen=True,capture_ok=True)
+                   for role in ("vpn_outer","vpn_inner","other_physical")]
+        path=dict(native_result="answer",native_doh_on_tun=False,udp53_result="reply",udp53_hijack=True)
+        def step(key,status,**extras):
+            return "CC-STEP "+json.dumps(dict(step=key,status=status,**extras))
+        lines=["READY — test",step("verify","started"), "CC-APP launch 100", step("verify","window_closed"),
+               step("verify","sampled",streams=streams,claude_rejects=3,dns_seen=True,dns_path=path),
+               "CC-APP inspect","CC-APP-LAUNCH owned",step("verify","pass"),"CC-APP finish",
+               "CC-APP-RESULT closed_owned","CC-USE opening","CC-APP use 200","CC-USE ready",
+               "CC-USE connected","CC-USE heartbeat","CC-USE heartbeat","CC-APP close-use",step("stop","started"),step("stop","pass")]
+        worker=Mock(stdin=io.StringIO(),stdout=io.StringIO("\n".join(lines)+"\n"),returncode=0)
+        worker.wait.return_value=0
+        test,daily=Mock(),Mock()
+        test.ownership.return_value=daily.open_for_use.return_value="owned"
+        test.finish.return_value=daily.finish.return_value="closed_owned"
+        channel=Mock()
+        with tempfile.TemporaryDirectory() as temp, patch.object(runner,"ROOT",Path(temp).resolve()), \
+                patch.object(runner.platform,"system",return_value="Darwin"), \
+                patch.object(runner.os,"geteuid",return_value=501,create=True), \
+                patch.object(runner,"TestDesktop",side_effect=[daily,test]), \
+                patch.object(runner,"setup_nodes",return_value=0),patch.object(runner,"wait_for_claude_exit"), \
+                patch.object(runner,"page_start_check"),contextlib.redirect_stdout(io.StringIO()), \
+                patch.object(runtime,"native_admin_worker",return_value=contextlib.nullcontext(worker)) as auth:
+            self.assertEqual(runner.page_task("protect",session_control=channel),0)
+            auth.assert_called_once_with("protect",vpn_session=False,session_control=channel)
+            test.finish.assert_called_once()
+            daily.open_for_use.assert_called_once()
+            daily.finish.assert_called_once()
+            saved=json.loads(next((Path(temp)/"logs").glob("health-*.json")).read_bytes())
+            self.assertEqual(saved["protection"]["phase"],"connected")
+            self.assertTrue(saved["protection"]["exchange_utc"])
+            self.assertEqual(saved["protection"]["checks"],2)
+            self.assertIsNotNone(saved["protection"]["last_check_utc"])
+            self.assertIsNotNone(saved["protection"]["max_interval_seconds"])
+            self.assertEqual([saved["checks"][k]["status"] for k in ("verify","stop")],["pass","pass"])
+
+
 class AutomaticWorkerLifecycleTests(unittest.TestCase):
     @unittest.skipIf(os.name == "nt", "macOS supervisor uses POSIX user identities")
     def test_worker_always_restores_after_success_or_rejected_evidence(self):
         from types import SimpleNamespace
         from unittest.mock import MagicMock, Mock
-        for verdict, with_vpn in ((True, False), (True, True), (False, True)):
-            with self.subTest(verdict=verdict), tempfile.TemporaryDirectory() as folder, contextlib.ExitStack() as st:
+        for verdict, with_vpn, keep, use in ((True,False,False,False), (True,True,False,False),
+                                              (False,True,False,False), (False,True,True,False),
+                                              (True,True,True,False), (True,True,True,True)):
+            with self.subTest(verdict=verdict, keep=keep, use=use), tempfile.TemporaryDirectory() as folder, contextlib.ExitStack() as st:
                 def replace(owner,name,**opts):
                     return st.enter_context(patch.object(owner,name,**opts))
                 net=Mock()
@@ -1064,12 +1350,26 @@ class AutomaticWorkerLifecycleTests(unittest.TestCase):
                 no_manual_launch=replace(runner,"launch_mac_claude",side_effect=AssertionError("unexpected manual launch"))
                 run=replace(runner,"automatic_verify",return_value=verdict)
                 events=replace(runner,"step_event")
+                handoff=replace(runner,"enter_daily_session",return_value=use)
+                original_serve=runner.serve
+                def inspect_session(*args, **kwargs):
+                    self.assertIs(args[1],net)
+                    self.assertFalse(net.terminate.called)
+                    self.assertEqual(bool(kwargs.get("protected")),use)
+                    self.assertEqual(bool(kwargs.get("restore_when_idle")),not use)
+                    with patch.object(runner.select,"select",return_value=([],[],[])), \
+                            patch.object(runner.time,"monotonic",side_effect=range(0,200,2)):
+                        return original_serve(*args, **kwargs)
+                serving=replace(runner,"serve",side_effect=inspect_session)
                 st.enter_context(contextlib.redirect_stdout(io.StringIO()))
-                if verdict:
-                    runner.start({},vpn=vpn,session_control=Mock(),auto_acceptance=True)
+                kwargs=dict(vpn=vpn,session_control=Mock(),auto_acceptance=True,keep_protected=keep)
+                if verdict and (not keep or use):
+                    runner.start({},**kwargs)
                 else:
                     with self.assertRaisesRegex(RuntimeError,"已停止并核对恢复"):
-                        runner.start({},vpn=vpn,session_control=Mock(),auto_acceptance=True)
+                        runner.start({},**kwargs)
+                serving.assert_called_once()
+                self.assertEqual(handoff.call_count,int(keep and verdict))
                 run.assert_called_once()
                 self.assertIs(run.call_args.kwargs["dns_log"], live if with_vpn else None)
                 if with_vpn:
@@ -1260,8 +1560,11 @@ class FixRegressionTests(unittest.TestCase):
         import re
         html = runner.DASHBOARD_HTML
         self.assertIn('id="session-acceptance"', html)
-        self.assertIn("一键检测并优化", html)
-        self.assertIn("一键检测并修复优化", html)
+        self.assertIn('id="session-acceptance" data-action="protect"', html)
+        self.assertIn("一键启动保护", html)
+        self.assertIn("修复并启动保护", html)
+        self.assertIn("仅验收并恢复", html)
+        self.assertIn('id="protected-stop" data-action="stop"', html)
         self.assertIn("仅检测出口（不启隔离）", html)
         self.assertIn("waitingExit", html)
         self.assertNotIn("一键验收并恢复", html)
@@ -1314,6 +1617,25 @@ class FixRegressionTests(unittest.TestCase):
             self.assertTrue(any(n.endswith("macos/0-体检与一键优化.command") for n in names))
             self.assertTrue(any(n.endswith("macos/_stage.sh") for n in names))
             self.assertFalse(any("/logs/" in n or "/bin/" in n or n.endswith("/nodes.json") for n in names))
+
+    def test_release_checks_inner_paths_and_refuses_private_literals(self):
+        import importlib.util
+        spec = importlib.util.spec_from_file_location("pack", Path(__file__).resolve().parents[1] /
+                                                      "scripts" / "package_release.py")
+        pkg = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(pkg)
+        with tempfile.TemporaryDirectory() as raw:
+            root = Path(raw).resolve() / "logs" / "测试 发行"
+            (root / "core").mkdir(parents=True)
+            source = root / "core" / "runner.py"
+            source.write_text('VERSION = "9.9.9"\n', encoding="utf-8")
+            self.assertIn(Path("core/runner.py"), pkg.collect_release_files(root))
+            for value in ("/" + "Users" + "/demo/private", "C:" + chr(92) + "Users" + chr(92) + "demo" + chr(92) + "private",
+                          "-----BEGIN " + "PRIVATE KEY-----"):
+                source.write_text('VERSION = "9.9.9"\n# ' + value, encoding="utf-8")
+                with self.assertRaises(ValueError):
+                    pkg.build_releases(root, root / "out")
+                self.assertFalse(list((root / "out").glob("*.zip")))
 
     def test_release_packager_and_stage_reject_symlinks_and_duplicate_entries(self):
         import importlib.util, subprocess, zipfile

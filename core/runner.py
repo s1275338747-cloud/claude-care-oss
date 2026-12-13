@@ -38,9 +38,10 @@ if sys.version_info < (3, 9):
 
 import config_builder as cfg
 import env_check as env
+import mac_region
 
 ROOT = CORE.parent
-VERSION = "1.0.1-rc4.8"
+VERSION = "2.0.0-rc3.1"
 STATE = Path("/var/run/claude-care-oss")
 CONTROL = STATE / "control.sock"
 
@@ -146,6 +147,16 @@ class Controller:
         return [uuid.UUID(row["id"]) for row in rows
                 if (row["metadata"].get("processPath", "").startswith(cfg.APP)
                     or cfg.NODE in row["chains"])]
+
+    def desktop_exchange(self):
+        """Observe a real, bidirectional normal-mode flow without retaining destinations."""
+        rows = self.request("GET", "/connections").get("connections") or []
+        for row in rows:
+            meta = row.get("metadata") or {}
+            if (cfg.NODE in (row.get("chains") or []) and meta.get("processPath", "").startswith(cfg.APP)
+                    and all(type(row.get(k)) is int and row[k] > 0 for k in ("upload", "download"))):
+                return True
+        return False
 
     def drain_claude(self, *, deadline=None):
         def within_window():
@@ -620,12 +631,90 @@ def receive_session_peer(channel):
     return runtime.anonymous_socket(descriptors[0], socket.SOCK_STREAM)
 
 
-def serve(server, child, api, obs, tun, index, vpn=None, session_control=None, *, restore_when_idle=False):
+def confirm_session(api, tun, index, vpn):
+    if socket.if_nametoindex(tun) != index:
+        raise RuntimeError("原隔离接口已变化")
+    api.require_mode(cfg.NORMAL)
+    (vpn.check_overlay if vpn is not None else env.confirm_routes)(tun)
+
+
+def use_event(phase):
+    # These fixed markers are emitted only by the worker, never by sing-box.
+    with contextlib.suppress(OSError):
+        print("CC-USE " + phase, flush=True)
+
+
+def enter_daily_session(api, tun, index, vpn):
+    """The ordinary-user launcher must confirm a fresh app after the test app exited."""
+    try:
+        confirm_session(api, tun, index, vpn)
+        for _ in range(20):
+            if not mac_claude_running():
+                break
+            time.sleep(0.2)
+        else:
+            raise RuntimeError("测试用 Claude 尚未完全退出")
+        confirm_session(api, tun, index, vpn)
+        api.drain_claude()
+        use_event("opening")
+        print("CC-APP use " + str(time.time_ns() + 25_000_000_000), flush=True)
+        if private_pipe_reply(time.monotonic() + 30) != {"app": "owned"}:
+            raise RuntimeError("未确认本轮日常 Claude 进程")
+        confirm_session(api, tun, index, vpn)
+        if not mac_claude_running():
+            raise RuntimeError("Claude 启动后已退出")
+    except (OSError, RuntimeError, ValueError, subprocess.SubprocessError, http.client.HTTPException,
+            AttributeError, KeyError, TypeError) as exc:
+        use_event("failed")
+        with contextlib.suppress(OSError):
+            print(f"未能进入日常保护。{exc}。请退出 Claude，等待恢复。", flush=True)
+        return False
+    use_event("ready")
+    return True
+
+
+def serve(server, child, api, obs, tun, index, vpn=None, session_control=None, *,
+          restore_when_idle=False, protected=False):
     lost = False
     blocked = False
     waiting_for_exit = False
     next_route_check = time.monotonic() + 3
+    exchange_seen = False
+    previously_idle = False
+    next_poll = 0.0
     while child.poll() is None:
+        # One timer owns both the overlay check and the protection signal.
+        # Otherwise a VPN-only pass between desktop polls can consume every deadline.
+        if not lost and (vpn is not None or protected):
+            try:
+                if vpn is not None:
+                    vpn.check_owner()
+                if time.monotonic() >= next_route_check:
+                    if protected:
+                        confirm_session(api, tun, index, vpn)
+                        use_event("heartbeat")
+                    else:
+                        vpn.check_overlay(tun)
+                    next_route_check = time.monotonic() + 3
+            except (ValueError, RuntimeError, OSError, http.client.HTTPException,
+                    subprocess.SubprocessError, AttributeError, TypeError, KeyError):
+                lost = True
+        if protected and time.monotonic() >= next_poll:
+            next_poll = time.monotonic() + 1
+            try:
+                idle = not mac_claude_running()
+            except (OSError, subprocess.SubprocessError):
+                idle = False  # An unreadable process list cannot authorize teardown.
+            if idle and previously_idle:
+                step_event("stop", "started")
+                return None
+            previously_idle = idle
+            if not lost and not exchange_seen and not idle:
+                with contextlib.suppress(OSError, RuntimeError, ValueError, http.client.HTTPException,
+                                         AttributeError, TypeError, KeyError):
+                    if api.desktop_exchange():
+                        exchange_seen = True
+                        use_event("connected")
         if restore_when_idle:
             # An incomplete process inventory cannot authorize removing the TUN.
             try:
@@ -640,26 +729,23 @@ def serve(server, child, api, obs, tun, index, vpn=None, session_control=None, *
                         print("Claude 仍在运行。请保存工作并按 ⌘Q 退出，工作台会自动继续恢复。", flush=True)
             except (OSError, subprocess.SubprocessError):
                 pass
-        if vpn is not None and not lost:
-            try:
-                vpn.check_owner()
-                if time.monotonic() >= next_route_check:
-                    vpn.check_overlay(tun)
-                    next_route_check = time.monotonic() + 3
-            except (ValueError, RuntimeError, OSError, subprocess.SubprocessError):
-                lost = True
         if lost and not blocked:
+            if protected:
+                use_event("blocked")
             try:
                 api.switch(cfg.TEST)
                 api.drain_claude()
                 blocked = True
                 with contextlib.suppress(OSError):
-                    if restore_when_idle:
+                    if protected:
+                        print("连接核对失败。请停止保护，恢复网络后重试。", flush=True)
+                    elif restore_when_idle:
                         print("原 VPN 或代理的连接核对失败。请保持原 VPN 在线；Claude 退出后会自动核对恢复。", flush=True)
                     else:
                         print("原 VPN 或用户态代理已失效。请退出 Claude 并执行第 3 步。", flush=True)
-            except (ValueError, RuntimeError, OSError, http.client.HTTPException):
+            except (ValueError, RuntimeError, OSError, http.client.HTTPException, AttributeError, KeyError, TypeError):
                 pass  # Keep the TUN online and keep retrying the lockout.
+        private_request = False
         if session_control is not None:
             readable, _, _ = select.select([server, session_control], [], [], 0.5)
             if not readable:
@@ -667,6 +753,7 @@ def serve(server, child, api, obs, tun, index, vpn=None, session_control=None, *
             if server not in readable:
                 try:
                     peer = receive_session_peer(session_control)
+                    private_request = peer is not None
                 except (ValueError, OSError):
                     peer = None
                 if peer is None:
@@ -687,6 +774,19 @@ def serve(server, child, api, obs, tun, index, vpn=None, session_control=None, *
             except OSError:
                 continue
             if command == b"stop":
+                if protected and private_request:
+                    # Only the existing authenticated dashboard can ask its own
+                    # ordinary-user child to quit. No process is force-terminated.
+                    with contextlib.suppress(OSError, ValueError, RuntimeError):
+                        print("CC-APP close-use", flush=True)
+                        private_pipe_reply(time.monotonic() + 15)
+                    try:
+                        exited = not mac_claude_running()
+                    except (OSError, subprocess.SubprocessError):
+                        exited = False
+                    if not exited:
+                        send_line(peer, "FAIL — Claude 尚未退出。请先保存工作，按 ⌘Q 完全退出后会自动恢复。")
+                        continue
                 step_event("stop", "started")
                 try:
                     if mac_claude_running():
@@ -697,6 +797,9 @@ def serve(server, child, api, obs, tun, index, vpn=None, session_control=None, *
                     continue
                 # The caller waits for graceful teardown and baseline readback.
                 return peer.dup()
+            if protected:
+                send_line(peer, "FAIL — 日常使用中不会再次模拟断线。请先停止保护。")
+                continue
             if command != b"verify":
                 send_line(peer, "FAIL — 无效命令")
                 continue
@@ -795,10 +898,31 @@ function run(args) {
             return
         # A direct child gives us a kernel-owned PID. LaunchServices open -a can attach
         # to a concurrently opened user session and cannot prove the same ownership.
+        self.spawn()
+        print("已启动本次测试用 Claude，正在等待它自己的网络请求。", flush=True)
+
+    def spawn(self):
         self.child = subprocess.Popen([str(self.executable)], cwd=self.executable.parents[2],
                                       stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
                                       stderr=subprocess.DEVNULL, start_new_session=True)
-        print("已启动本次测试用 Claude，正在等待它自己的网络请求。", flush=True)
+
+    def open_for_use(self, receipt, expires_ns):
+        if (self.attempted or not receipt.keep_protected or not receipt.persisted_pass
+                or receipt.test_app_status != "closed_owned" or receipt.use_phase != "opening"
+                or not 0 < expires_ns - time.time_ns() <= 25_000_000_000):
+            return "unconfirmed"
+        self.attempted = True
+        self.preflight()
+        if mac_claude_running() or time.time_ns() >= expires_ns:
+            return "unconfirmed"
+        self.spawn()
+        # Allow the signed app to settle. A launch stub which immediately exits
+        # cannot establish ownership of a daily session.
+        for _ in range(6):
+            time.sleep(0.25)
+            if self.child.poll() is not None:
+                return "unconfirmed"
+        return self.ownership()
 
     def ownership(self):
         if self.child is not None and self.child.poll() is None and env.pid_path(self.child.pid) == str(self.executable):
@@ -822,7 +946,7 @@ function run(args) {
         return "owned_wait"
 
 
-def automatic_verify(api, obs, tun, index, vpn, *, dns_log=None):
+def automatic_verify(api, obs, tun, index, vpn, *, dns_log=None, keep_protected=False):
     step_event("verify", "started")
     def open_test_app(deadline):
         # Wall time is shared by both processes on all supported Python versions.
@@ -860,7 +984,10 @@ def automatic_verify(api, obs, tun, index, vpn, *, dns_log=None):
     with contextlib.suppress(OSError):
         print("CC-APP-RESULT " + status, flush=True)
     if cause is None and status != "unconfirmed":
-        print("十秒验收通过，正在停止本轮隔离并核对恢复。", flush=True)
+        if keep_protected:
+            print("十秒验收通过，正在复核正常模式并打开日常 Claude。", flush=True)
+        else:
+            print("十秒验收通过，正在停止本轮隔离并核对恢复。", flush=True)
         return True
     return False
 
@@ -1068,7 +1195,11 @@ def check_failed_setup(vpn, baseline, tun):
         raise
 
 
-def start(nodes, vpn=None, *, session_control=None, auto_acceptance=False):
+def start(nodes, vpn=None, *, session_control=None, auto_acceptance=False, keep_protected=False, us_zone=None):
+    if us_zone is not None and not keep_protected:
+        raise ValueError("美国环境只支持本轮持续保护")
+    if keep_protected and not auto_acceptance:
+        raise ValueError("持续保护需要本次完整验收")
     if auto_acceptance and session_control is None:
         raise ValueError("一键验收须由本次已授权的工作台发起")
     if vpn is None and cfg.select_node(nodes)["server"].rstrip(".").lower().endswith(".invalid"):
@@ -1084,8 +1215,8 @@ def start(nodes, vpn=None, *, session_control=None, auto_acceptance=False):
     gui_user = pwd.getpwuid(gui_uid).pw_name
     exe = runtime.find_sing_box()
     stop_peer = None
-    verified = False
-    with server_socket() as server:
+    verified = in_use = False
+    with server_socket() as server, contextlib.ExitStack() as system_changes:
         baseline = network_baseline()
         used = {name for _, name in socket.if_nameindex()}
         tun = next(f"utun{i}" for i in range(256) if f"utun{i}" not in used)
@@ -1102,6 +1233,8 @@ def start(nodes, vpn=None, *, session_control=None, auto_acceptance=False):
             vpn.check_owner()
             config = cfg.build_vpn(vpn.node, cfg.NORMAL, port, api.secret, tun, resolvers, vpn.plan)
         syntax_check(exe, config, STATE)
+        if us_zone is not None:
+            system_changes.enter_context(mac_region.system_zone(us_zone))
         with check_failed_setup(vpn, baseline, tun), tempfile.TemporaryDirectory(dir=STATE) as work, \
                 contextlib.ExitStack() as observation:
             path = Path(work) / "sing-box-runtime.json"
@@ -1154,15 +1287,22 @@ def start(nodes, vpn=None, *, session_control=None, auto_acceptance=False):
                     if auto_acceptance:
                         print(f"READY — {tun} 在线，normal，准备自动验收。", flush=True)
                         try:
-                            verified = automatic_verify(api, obs, tun, index, vpn, dns_log=dns_log)
+                            verified = automatic_verify(api, obs, tun, index, vpn, dns_log=dns_log,
+                                                        keep_protected=keep_protected)
                         finally:
                             with contextlib.suppress(OSError, RuntimeError, subprocess.SubprocessError):
                                 observation.close()
-                            step_event("stop", "started")
-                            with contextlib.suppress(OSError):
-                                print("正在核对进程状态并恢复本轮网络。", flush=True)
-                            stop_peer = serve(server, child, api, obs, tun, index, vpn, session_control,
-                                              restore_when_idle=True)
+                            if verified and keep_protected:
+                                in_use = enter_daily_session(api, tun, index, vpn)
+                            if in_use:
+                                stop_peer = serve(server, child, api, obs, tun, index, vpn, session_control,
+                                                  protected=True)
+                            else:
+                                step_event("stop", "started")
+                                with contextlib.suppress(OSError):
+                                    print("正在核对进程状态并恢复本轮网络。", flush=True)
+                                stop_peer = serve(server, child, api, obs, tun, index, vpn, session_control,
+                                                  restore_when_idle=True)
                     else:
                         try:
                             launched = launch_mac_claude(gui_uid, gui_user)
@@ -1191,6 +1331,8 @@ def start(nodes, vpn=None, *, session_control=None, auto_acceptance=False):
             finish_stop(None, tun, baseline, vpn)
         if auto_acceptance and not verified:
             raise RuntimeError("本轮已停止并核对恢复，十秒验收未通过。请查看本轮报告。")
+        if keep_protected and not in_use:
+            raise RuntimeError("防泄漏验收通过，但日常 Claude 启动未确认。本轮已停止并核对恢复。")
 
 
 def finish_stop(stop_peer, tun, baseline, vpn):
@@ -1366,7 +1508,10 @@ def local_connection_preview():
 
 def setup_nodes(ready=False, inspect=False, offer_vpn=False, *, graphical=False):
     path = ROOT / "nodes.json"
-    original, saved = existing_node(path)
+    binding = os.environ.get("CLAUDE_CARE_TUNNEL_ID") if ready and offer_vpn and graphical else None
+    if binding is not None and not re.fullmatch("[0-9a-f]{64}", binding):
+        raise RuntimeError("本次连接标识无效，请返回总览重新识别")
+    original, saved = (None, None) if binding else existing_node(path)
     exe = None if inspect else runtime.find_sing_box()
     offered = []
     failed = None
@@ -1384,7 +1529,7 @@ def setup_nodes(ready=False, inspect=False, offer_vpn=False, *, graphical=False)
 
     while True:
         if not offered:
-            discovered, notes = runtime.discover_nodes()
+            discovered, notes = ([], []) if binding else runtime.discover_nodes()
             for note in notes:
                 print(note)
             items = ([("已保存的连接", saved)] if saved else []) + discovered
@@ -1430,6 +1575,7 @@ def setup_nodes(ready=False, inspect=False, offer_vpn=False, *, graphical=False)
                     vpn = None
                     vpn_error = str(exc)
                 if vpn is not None:
+                    require_binding(binding, vpn)
                     print("已发现活动 Windows 全隧道 VPN。将核对绑定出口并隔离 Claude（无需填写节点）。")
                     if graphical or not input("按回车复用当前 VPN 启动隔离，输入 Q 退出：").strip():
                         return vpn
@@ -1454,6 +1600,7 @@ def setup_nodes(ready=False, inspect=False, offer_vpn=False, *, graphical=False)
                 except RuntimeError as exc:
                     print(exc)
                 else:
+                    require_binding(binding, identity)
                     print(f"已发现现有 IPv4 隧道 {identity.name}。可测试复用 VPN（macOS 实验模式）。")
                     print("覆盖进入项目 TUN 的公网 IPv4/TCP。原 VPN 外层、局域网等系统路由例外另行保留。")
                     print("原 VPN 真正掉线时，其他经过项目 TUN 的应用和 DNS 也可能暂停。退出 Claude 后双击 3 可撤销本次隔离。")
@@ -1811,6 +1958,10 @@ class DesktopReceipt:
     def __enter__(self):
         self.started = self.now()
         self.automatic = False
+        self.keep_protected = self.persisted_pass = False
+        self.use_phase = self.protected_at = self.exchange_at = None
+        self.beat_count, self.beat_time, self.max_gap, self.last_beat = 0, None, 0, None
+        self.regional = {}
         self.path = None
         self.write_lock = threading.RLock()
         self.finalized = False
@@ -1984,6 +2135,35 @@ class DesktopReceipt:
                 self._observe_line(line)
 
     def _observe_line(self, line):
+        if self.regional and line.startswith("CC-ZONE "):
+            result = line[8:].strip()
+            if result in ("unchanged", "applied", "restored", "review"):
+                self.regional["zone"] = result
+            return
+        if self.keep_protected and line.startswith("CC-USE "):
+            phase = line[7:].strip()
+            if phase == "opening" and self.persisted_pass and self.test_app_status == "closed_owned":
+                self.use_phase = "opening"
+            elif phase == "ready" and self.use_phase == "opening":
+                self.use_phase = "ready"
+                self.protected_at = self.now()
+                self.last_beat = time.monotonic()
+            elif phase == "heartbeat" and self.use_phase in ("ready", "connected"):
+                now = time.monotonic()
+                self.max_gap = max(self.max_gap, now-self.last_beat)
+                self.beat_count += 1
+                self.last_beat, self.beat_time = now, self.now()
+                if self.beat_count != 1 and self.beat_count % 4:
+                    return
+            elif phase == "connected" and self.use_phase == "ready":
+                self.use_phase = "connected"
+                self.exchange_at = self.now()
+            elif phase in ("failed", "blocked") and self.use_phase != phase:
+                self.use_phase = phase
+            else:
+                return
+            self.save(final=False)
+            return
         if self.automatic and line.startswith("CC-APP-LAUNCH "):
             outcome = line[len("CC-APP-LAUNCH "):].strip()
             if outcome in ("owned", "app_already_open", "app_launch_expired", "app_launch_unconfirmed"):
@@ -2056,6 +2236,13 @@ class DesktopReceipt:
         if self.automatic:
             data["test_application"] = self.test_app_status or "unobserved"
             data.update(app_launch=self.app_launch, window_closed=self.window_closed, waiting_for_exit=self.waiting_for_exit)
+        if self.keep_protected:
+            data["protection"] = {"phase": self.use_phase or "not_started",
+                                  "started_utc": self.protected_at, "exchange_utc": self.exchange_at,
+                                  "checks": self.beat_count, "last_check_utc": self.beat_time,
+                                  "max_interval_seconds": round(self.max_gap, 2) if self.beat_count else None}
+        if self.regional:
+            data["us_settings"] = dict(self.regional)
         if final and self.comparison is not None:
             data["bridge_comparison"] = self.comparison.summary()
         try:
@@ -2066,7 +2253,9 @@ class DesktopReceipt:
                 optimizer.replace_file(self.path, (json.dumps(data, ensure_ascii=False, indent=2) + "\n").encode("utf-8"))
             if json.loads(self.path.read_bytes()) != data:
                 raise ValueError("启动记录读回失败")
+            self.persisted_pass = checks["verify"]["status"] == "pass"
         except (OSError, ValueError):
+            self.persisted_pass = False
             with contextlib.suppress(OSError):
                 print("本地启动记录未能保存或重新读取。", file=sys.stderr)
         else:
@@ -2076,9 +2265,16 @@ class DesktopReceipt:
                 print("CC-RECEIPT " + self.path.name, flush=True)
 
 
-def desktop_start(guided=False, *, graphical=False, session_control=None, auto_acceptance=False):
+def desktop_start(guided=False, *, graphical=False, session_control=None, auto_acceptance=False, keep_protected=False,
+                  regional_id=None):
+    if regional_id is not None and not (keep_protected and graphical and auto_acceptance and session_control is not None):
+        raise ValueError("仅持续保护支持临时美国环境")
+    if keep_protected and not auto_acceptance:
+        raise ValueError("持续保护需要本次完整验收")
     if platform.system() != "Darwin" or os.geteuid() == 0:
         raise RuntimeError("请从普通 macOS 桌面账户打开启动器")
+    # 引擎由工作台或用户显式选择；未验收的引擎在此拒绝，绝不静默回退到 TUN。
+    engine_from_env()
     if graphical and session_control is None:
         raise RuntimeError("图形启动须由当前工作台发起，请重新打开完整工作台")
     if auto_acceptance and not graphical:
@@ -2088,6 +2284,8 @@ def desktop_start(guided=False, *, graphical=False, session_control=None, auto_a
         lost = threading.Event()
         receipt = stack.enter_context(DesktopReceipt())
         receipt.automatic = auto_acceptance
+        receipt.keep_protected = keep_protected
+        daily_app = TestDesktop() if keep_protected else None
         desktop = TestDesktop() if auto_acceptance else None
         if desktop is not None:
             desktop.preflight()
@@ -2119,8 +2317,13 @@ def desktop_start(guided=False, *, graphical=False, session_control=None, auto_a
             runtime.require_vpn(selection)
             cmd.append("--vpn-session")
         if graphical:
+            request = "protect" if keep_protected else "acceptance" if auto_acceptance else "start"
+            if regional_id is not None:
+                if mac_region.binding(mac_region.snapshot()) != regional_id:
+                    raise RuntimeError("时区、地区或输入法已变化，已取消本次启动。请重新检查。")
+                request = "protect-us"
             print("正在请求 macOS 对本轮隔离、验收和恢复的授权。请在系统弹窗中完成认证。", flush=True)
-            supervisor = runtime.native_admin_worker("acceptance" if auto_acceptance else "start",
+            supervisor = runtime.native_admin_worker(request,
                                                      vpn_session=payload is not None, session_control=session_control)
         else:
             subprocess.run(["/usr/bin/sudo", "-v"], check=True)
@@ -2130,6 +2333,11 @@ def desktop_start(guided=False, *, graphical=False, session_control=None, auto_a
             if session_control is not None:
                 session_control.close()  # The authenticated worker now owns this end.
             receipt.worker = child
+            if regional_id is not None:
+                receipt.regional = dict.fromkeys(("region", "keyboard", "zone"), "pending")
+                us_plan = stack.enter_context(mac_region.user_settings(regional_id, ROOT / "backups", receipt.regional))
+                child.stdin.write(us_plan["zone"] + "\n")
+                child.stdin.flush()
             ready = threading.Event()
             def relay():
                 for line in child.stdout:
@@ -2142,6 +2350,27 @@ def desktop_start(guided=False, *, graphical=False, session_control=None, auto_a
                                 desktop.launch(int(launch[1]))
                             except (OSError, RuntimeError, subprocess.SubprocessError):
                                 print("测试用 Claude 未能启动，请查看本轮报告。", flush=True)
+                        elif daily_app is not None and (line.startswith("CC-APP use ") or
+                                                         line.rstrip() == "CC-APP close-use"):
+                            opening = re.fullmatch(r"CC-APP use ([0-9]{1,20})\s*", line)
+                            result = "unconfirmed"
+                            try:
+                                if opening:
+                                    result = daily_app.open_for_use(receipt, int(opening[1]))
+                                    if result == "owned" and regional_id is not None:
+                                        receipt.regional["on_open"] = "review"
+                                        try:
+                                            if mac_region.confirm_user_settings(us_plan):
+                                                receipt.regional["on_open"] = "verified"
+                                        except mac_region.ISSUES:
+                                            pass
+                                elif line.rstrip() == "CC-APP close-use":
+                                    result = daily_app.finish()
+                            except (OSError, ValueError, RuntimeError, subprocess.SubprocessError):
+                                pass
+                            with contextlib.suppress(OSError, ValueError):
+                                child.stdin.write(json.dumps({"app": result}) + "\n")
+                                child.stdin.flush()
                         elif line.rstrip() in ("CC-APP inspect", "CC-APP finish"):
                             inspect = line.rstrip() == "CC-APP inspect"
                             try:
@@ -2161,6 +2390,8 @@ def desktop_start(guided=False, *, graphical=False, session_control=None, auto_a
                             return
                         continue
                     receipt.observe(line)
+                    if line.startswith("CC-ZONE "):
+                        continue
                     if receipt.ready_at:
                         ready.set()
                     if not line.startswith(("CC-DIAG ", "CC-STEP ", "CC-APP-RESULT ", "CC-APP-LAUNCH ")):
@@ -2201,7 +2432,7 @@ def main():
     if len(sys.argv) == 3 and sys.argv[1] == "--page-task":
         return page_task(sys.argv[2])
     if (sys.platform == "darwin" and len(sys.argv) == 5 and sys.argv[1] == "--page-task"
-            and sys.argv[2] in ("start", "acceptance") and sys.argv[3] == "--session-control-fd"):
+            and sys.argv[2] in ("start", "acceptance", "protect") and sys.argv[3] == "--session-control-fd"):
         with runtime.anonymous_socket(int(sys.argv[4]), socket.SOCK_STREAM) as channel:
             return page_task(sys.argv[2], session_control=channel)
     if sys.platform == "darwin" and sys.argv[1:] in (["--desktop-worker"], ["--desktop-worker", "--vpn-session"]):
@@ -2214,7 +2445,7 @@ def main():
         if len(sys.argv) == 5 and sys.argv[4] != "--vpn-session":
             raise ValueError("无效工作进程参数")
         return windows_worker(int(sys.argv[2]), sys.argv[3], vpn_session=(len(sys.argv) == 5))
-    parser = argparse.ArgumentParser(description="Claude Care OSS 1.0")
+    parser = argparse.ArgumentParser(description=f"万象格 Claude Care OSS {VERSION}")
     sub = parser.add_subparsers(dest="command", required=True)
     dashboard = sub.add_parser("dashboard", help="打开本机图形控制台")
     dashboard.add_argument("--view", choices=["overview", "protection", "verify", "stop"], default="overview")
@@ -2227,23 +2458,37 @@ def main():
     mode.add_argument("--inspect", action="store_true", help="只读发现本机代理及 macOS、Windows 当前网络路径")
     sub.add_parser("optimize").add_argument("--dry-run", action="store_true", help="仅预览配置差异")
     sub.add_parser("vpn-check", help="临时验证现有 VPN，不启动项目 TUN").add_argument("--save", action="store_true")
+    network = sub.add_parser("network-detect", help="只读识别当前网络接入方式")
+    network.add_argument("--json", action="store_true", help="输出机器可读结果")
     start_parser = sub.add_parser("start")
     startup = start_parser.add_mutually_exclusive_group()
     startup.add_argument("--desktop", action="store_true", help="macOS 普通账户双击启动")
     startup.add_argument("--guided", action="store_true", help="macOS 一键验收")
     startup.add_argument("--vpn-session", action="store_true", help=argparse.SUPPRESS)
     start_parser.add_argument("--auto-acceptance", action="store_true", help=argparse.SUPPRESS)
+    start_parser.add_argument("--us-timezone", action="store_true", help=argparse.SUPPRESS)
+    start_parser.add_argument("--keep-protected", action="store_true", help=argparse.SUPPRESS)
     start_parser.add_argument("--session-control-fd", type=int, help=argparse.SUPPRESS)
     for command in ("rollback", "verify", "stop"):
         sub.add_parser(command)
     args = parser.parse_args()
+    if args.command == "start" and args.us_timezone and not (
+            sys.platform == "darwin" and args.keep_protected and args.auto_acceptance
+            and args.session_control_fd is not None and os.geteuid() == 0):
+        raise ValueError("美国环境需要本轮工作台的持续保护授权")
     runtime.require_python()
     if args.command == "dashboard":
         return run_dashboard(args.view)
     if args.command == "vpn-check":
         return vpn_check(args.save)
+    if args.command == "network-detect":
+        view = network_snapshot()
+        print(json.dumps(view, ensure_ascii=False, indent=2) if args.json else network_report(view))
+        return 0
     if args.command == "prepare":
         return prepare(dry_run=args.dry_run)
+    if args.command == "start":
+        engine_from_env()
     if args.command == "start" and (args.desktop or args.guided):
         return desktop_start(args.guided)
     if args.command == "setup":
@@ -2258,7 +2503,7 @@ def main():
             raise RuntimeError("请用自己的桌面账户运行配置优化和回滚")
         return optimizer.optimize(dry_run=args.dry_run) if args.command == "optimize" else optimizer.rollback()
     if platform.system() == "Windows":
-        if args.command == "start" and args.auto_acceptance:
+        if args.command == "start" and (args.auto_acceptance or args.keep_protected):
             raise ValueError("一键验收仅支持 macOS")
         if args.command == "start":
             if args.vpn_session:
@@ -2287,10 +2532,18 @@ def main():
             channel = None
             if args.session_control_fd is not None:
                 channel = stack.enter_context(runtime.anonymous_socket(args.session_control_fd, socket.SOCK_STREAM))
+            settings = {}
+            if args.us_timezone:
+                original = sys.stdin.buffer.readline(128)
+                if not original.endswith(b"\n") or original[:-1] != mac_region.zone().encode("ascii"):
+                    raise ValueError("Mac 时区与预览不一致，已取消")
+                settings["us_zone"] = original[:-1].decode("ascii")
             if args.vpn_session:
-                start(None, read_vpn_session(sys.stdin.buffer), session_control=channel, auto_acceptance=args.auto_acceptance)
+                start(None, read_vpn_session(sys.stdin.buffer), session_control=channel, auto_acceptance=args.auto_acceptance,
+                      keep_protected=args.keep_protected, **settings)
             else:
-                start(cfg.read_nodes(ROOT / "nodes.json"), session_control=channel, auto_acceptance=args.auto_acceptance)
+                start(cfg.read_nodes(ROOT / "nodes.json"), session_control=channel, auto_acceptance=args.auto_acceptance,
+                      keep_protected=args.keep_protected, **settings)
         return 0
     return client(args.command)
 
@@ -3055,7 +3308,8 @@ def windows_run(command, nodes=None, vpn=None):
 def page_start_check():
     import optimizer
     path = ROOT / "nodes.json"
-    data = check(cfg.read_nodes(path if path.exists() else ROOT / "nodes.example.json"), save=True)
+    pinned = bool(os.environ.get("CLAUDE_CARE_TUNNEL_ID"))
+    data = check(cfg.read_nodes(path if not pinned and path.exists() else ROOT / "nodes.example.json"), save=True)
     if not data["profile"].get("ip") or not data["runtime"].get("sing_box_version"):
         raise RuntimeError("体检未能确认出口和网络核心，请查看环境检测。")
     if optimizer.scan() or any(d["state"] in ("applying", "restoring") for _, d in optimizer.history()):
@@ -3064,10 +3318,12 @@ def page_start_check():
 
 def page_task(action, *, session_control=None):
     """Run one fixed desktop action with line-oriented input from its owning page."""
-    commands = {"setup", "start", "acceptance", "verify", "stop", "vpn_check", "check"}
+    commands = {"setup", "start", "acceptance", "protect", "verify", "stop", "vpn_check", "check"}
     if action not in commands:
         raise ValueError("未知操作")
-    if action == "acceptance" and (platform.system() != "Darwin" or session_control is None):
+    if action in ("start", "acceptance", "protect"):
+        engine_from_env()
+    if action in ("acceptance", "protect") and (platform.system() != "Darwin" or session_control is None):
         raise ValueError("一键验收需要当前 macOS 工作台的会话授权")
     if platform.system() == "Darwin" and os.geteuid() == 0:
         raise RuntimeError("图形页面须以当前普通桌面用户运行")
@@ -3093,6 +3349,12 @@ def page_task(action, *, session_control=None):
                 raise RuntimeError("体检证据不完整；已保存采样结果")
             return 0
         if platform.system() == "Darwin":
+            if action == "protect":
+                options = {}
+                if "CLAUDE_CARE_US_PLAN" in os.environ:
+                    options["regional_id"] = os.environ.pop("CLAUDE_CARE_US_PLAN")
+                return desktop_start(graphical=True, session_control=session_control, auto_acceptance=True,
+                                     keep_protected=True, **options)
             if action == "acceptance":
                 return desktop_start(graphical=True, session_control=session_control, auto_acceptance=True)
             if action == "start":
@@ -3118,6 +3380,184 @@ def page_task(action, *, session_control=None):
             globals().pop("input", None)
 
 
+def protection_status(*, plan=None, session=None, receipt=None, scope="history", progress=None):
+    """独立保护状态面：每个维度各自判定，历史结论不得提升实时保护等级。
+
+    本版本没有应用流量覆盖通道，因此 application 恒为 unverified、真实故障
+    保护恒为 unverified；配置扫描通过、监督进程存活或历史 PASS 都不作为
+    当前网络保护成立的证据。
+    """
+    session = session if isinstance(session, dict) else {}
+    plan = plan if isinstance(plan, dict) else None
+    report = receipt if isinstance(receipt, dict) and receipt else None
+    if (scope == "pending" and isinstance(progress, dict) and progress.get("version") == VERSION
+            and progress.get("kind") == "macos_desktop_progress" and progress.get("workflow") == "one_click"):
+        report = progress
+    checks = report.get("checks") if report else None
+    checks = checks if isinstance(checks, dict) else {}
+
+    def verdict(name):
+        value = checks.get(name)
+        value = value.get("status") if isinstance(value, dict) else None
+        return {"pass": "pass", "fail": "fail"}.get(value, "unobserved")
+
+    ended = report.get("ended_utc") if report else None
+    ended = ended if isinstance(ended, str) and ended else None
+    if plan is None:
+        config = {"status": "not_checked", "checked_at_utc": None,
+                  "scanned_files": None, "pending_files": None}
+    else:
+        files = plan.get("files") if isinstance(plan.get("files"), list) else []
+        scanned = plan.get("scanned") if isinstance(plan.get("scanned"), list) else []
+        checked = plan.get("completed_at_utc")
+        config = {"status": "changes_pending" if files else "passed",
+                  "checked_at_utc": checked if isinstance(checked, str) and checked else None,
+                  "scanned_files": len(scanned), "pending_files": len(files)}
+    owns, active = bool(session.get("owns")), bool(session.get("active"))
+    supervisor = "running" if session.get("supervisor") else ("none" if not active else "unconfirmed")
+    return {
+        "config_check": config,
+        "runtime": {"ownership": "workbench" if owns else "none", "supervisor": supervisor,
+                    "proxy_core": "unknown", "listener": "unknown", "vpn": "unknown",
+                    "engine": session.get("engine") if session.get("engine") in ("tun", "app_proxy") else "tun",
+                    "adapter_kind": session.get("adapter_kind") or "tunnel"},
+        "application": {"status": "unverified", "coverage": "unknown",
+                        "evidence": "none" if report is None else "start_receipt_only"},
+        "acceptance": {"scope": scope if scope in ("history", "current", "pending", "unavailable") else "history",
+                       "status": verdict("verify"), "mode": "simulated_reject_window",
+                       "ended_at_utc": ended},
+        "failure_policy": {"status": "unverified", "core_crash": "unverified",
+                           "vpn_disconnect": "unverified"},
+        "recovery": {"status": verdict("stop"), "checked_at_utc": ended},
+        "overall": {"level": "unverified", "reason": "realtime_reach_evidence_missing",
+                    "history_acceptance": verdict("verify")},
+    }
+
+
+NETWORK_SCAN_TTL = 20
+STARTABLE_ENGINES = ("tunnel",)
+
+
+def engine_from_env(environ=None):
+    """Resolve the requested engine and refuse anything not yet validated.
+
+    The refusal is deliberate: an unvalidated engine must fail loudly here
+    instead of quietly degrading to the legacy TUN path.
+    """
+    source = os.environ if environ is None else environ
+    engine_name = (source.get("CLAUDE_CARE_ENGINE") or "tun").strip()
+    adapter_name = (source.get("CLAUDE_CARE_ADAPTER") or "tunnel").strip()
+    if engine_name not in ("tun", "app_proxy"):
+        raise RuntimeError("未知代理引擎，本次启动已取消")
+    if adapter_name not in ("tunnel", "proxy", "system_proxy", "manual"):
+        raise RuntimeError("未知接入方式，本次启动已取消")
+    if engine_name != "tun" or adapter_name not in STARTABLE_ENGINES:
+        raise RuntimeError(f"{adapter_name} 接入方式尚未通过实机验收，本次启动已拒绝；"
+                           "不会自动回退到 TUN 模式")
+    return engine_name, adapter_name
+
+
+def tunnel_key(name, index, address, generation):
+    payload = json.dumps([name, index, address, generation], separators=(",", ":"))
+    return hashlib.sha256(payload.encode("utf-8")).hexdigest()
+
+
+def require_binding(binding, vpn):
+    if binding is None:
+        return
+    actual = tunnel_key(vpn.name, vpn.index, vpn.address, getattr(vpn, "guid", None) or vpn.generation)
+    if not hmac.compare_digest(binding, actual):
+        raise RuntimeError("选择后 VPN 已重连或更换，已中止。请在总览重新识别并选择")
+
+
+def local_proxy_probe(host, port):
+    # The overview must never initiate connections to external proxy endpoints.
+    import network_adapters as adapters
+    if host not in ("127.0.0.1", "::1", "localhost") or type(port) is not int or not 1 <= port <= 65535:
+        return False
+    return adapters.Adapter._tcp_probe("127.0.0.1" if host == "localhost" else host, port)
+
+
+def network_snapshot(*, targets=None, probe=None, platform_obj=None):
+    """Read-only access-mode detection for the console.
+
+    Returns a JSON-safe view. Nothing here opens a port, writes a config or
+    touches the VPN; a detection is a statement about what *could* be used, not
+    a grant to use it.
+    """
+    import network_adapters as adapters
+    import vpn_engine as engine
+    holder = platform_obj or adapters.net.current_platform()
+    detections = adapters.detect_environment(holder, targets=targets or adapters.PROBE_TARGETS,
+                                            probe=probe or local_proxy_probe)
+    view = engine.describe(detections, platform=holder)
+    view["platform"].pop("core_candidates", None)
+    for row, item in zip(view["candidates"], detections):
+        evidence = item["detection"].evidence
+        if row["found"] and row["kind"] == "tunnel":
+            identity = evidence["identity"]
+            row["binding"] = tunnel_key(*(identity[k] for k in ("name", "index", "address", "generation")))
+        elif row["found"]:
+            row["binding"] = hashlib.sha256(json.dumps(evidence, sort_keys=True).encode()).hexdigest()
+        if row["kind"] in ("proxy", "system_proxy") and evidence.get("host"):
+            row["summary"] = ("已确认本机端口应答，尚未验证代理协议" if row["found"] else
+                              "发现代理设置，未确认本机端口或外部代理")
+            if view["recommended"]["kind"] == row["kind"]:
+                view["recommended"]["summary"] = row["summary"]
+    view["scanned_at_utc"] = datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+    return view
+
+
+def manual_network_check(data, platform_obj=None, probe=None):
+    """Only check a local port or a named active interface. No settings are saved."""
+    import network_adapters as adapters
+    holder = platform_obj or adapters.net.current_platform()
+    mode = data.get("mode")
+    if mode == "interface" and set(data) == {"action", "mode", "interface"}:
+        name = data["interface"]
+        if not isinstance(name, str) or not re.fullmatch(r"[\w .()-]{1,80}", name) or name.strip() != name:
+            raise ValueError("请输入本机接口名称，不要填写地址、密码或链接")
+        if isinstance(holder, adapters.net.WindowsPlatform):
+            if holder.tunnel_identity()["name"] != name:
+                raise ValueError("该接口未承载当前全隧道")
+        else:
+            manual = adapters.ManualAdapter(holder, interface=name, confirmed=True)
+            if not manual.validate().ok:
+                raise ValueError("接口未就绪或缺少 IPv4 地址")
+            detected = adapters.TunnelAdapter(holder).detect()
+            if not detected.found or detected.evidence["identity"]["name"] != name:
+                raise ValueError("该接口未承载两条公网选路")
+        return "已核对活动隧道。可重新识别并选择该隧道，未更改当前选择。"
+    if mode in ("http", "socks5") and set(data) == {"action", "mode", "port"}:
+        port = data["port"]
+        if type(port) is not int or not 1 <= port <= 65535:
+            raise ValueError("请输入 1 到 65535 之间的整数端口")
+        upstream = {"scheme": mode, "host": "127.0.0.1", "port": port}
+        manual = adapters.ManualAdapter(holder, upstream=upstream, confirmed=True,
+            verify=lambda: ((probe or local_proxy_probe)("127.0.0.1", port), "本机端口未应答"))
+        if not manual.validate().ok:
+            raise ValueError("本机端口未应答，请检查代理客户端")
+        return f"本机端口 {port} 已应答。尚未验证 {mode.upper()} 协议或出口，未修改启动设置。"
+    raise ValueError("仅可核对一个本机接口或本机 HTTP、SOCKS5 端口")
+
+
+def network_report(view):
+    """Human-readable access-mode report; read-only evidence, no verdicts invented."""
+    lines = ["接入方式识别（只读，不修改 VPN、系统代理或路由）", ""]
+    for row in view.get("candidates", []):
+        mark = "可用" if row.get("found") else "不可用"
+        lines.append(f"- {row.get('label') or row.get('kind')}：{mark}"
+                     f"〔{row.get('status')}〕{row.get('summary') or ''}")
+    rec = view.get("recommended") or {}
+    if rec:
+        lines += ["", f"推荐：{rec.get('label') or rec.get('kind')}（{rec.get('status')}）"]
+        if rec.get("summary"):
+            lines.append(f"依据：{rec['summary']}")
+    if view.get("note"):
+        lines += ["", view["note"]]
+    return "\n".join(lines)
+
+
 class DashboardState:
     """One foreground action and a separately owned, long-lived network session."""
     def __init__(self):
@@ -3134,6 +3574,22 @@ class DashboardState:
         self.vpn_preflight = None
         self.start_job = None
         self.start_receipt = None
+        self.use_signal = None
+        self.use_seen = 0.0
+        self.use_id = None
+        # 新引擎在实机验收前始终保持非默认：默认仍走旧 TUN。
+        self.engine = "tun"
+        self.adapter_kind = "tunnel"
+        # 只读识别结果与用户选择分开保存：识别可以随时重跑，选择必须由用户确认。
+        self.network = None
+        self.network_at = 0.0
+        self.network_error = ""
+        self.selected_binding = None
+        self.network_invalid = False
+        self.manual_result = ""
+        self.selected = {"kind": "tunnel", "engine": "tun", "confirmed": False}
+        self._platform = None
+        self._probe = None
 
     @staticmethod
     def logs():
@@ -3217,6 +3673,7 @@ class DashboardState:
         retained = []
         edits = optimizer.scan(retained_proxies=retained)
         connection = local_connection_preview()
+        regional = mac_region.preview()
         scanned = [p.name for p in optimizer.targets().values() if p.is_file()]
         transaction = next(((p.name, data) for p, data in optimizer.history() if data["state"] != "restored"), None)
         files = [{"name": e.path.name, "fields": [".".join(f) for f in e.changes],
@@ -3226,7 +3683,7 @@ class DashboardState:
         with self.lock:
             self.edits, self.transaction = edits, transaction
             self.plan = {"id": secrets.token_urlsafe(24), "files": files, "scanned": scanned,
-                         "connection": connection, "retained_proxies": retained,
+                         "connection": connection, "retained_proxies": retained, "us_settings": regional,
                          "source": source, "completed_at_utc": DesktopReceipt.now(),
                          "rollback": bool(restored), "restore_files": restored}
 
@@ -3239,6 +3696,96 @@ class DashboardState:
             return None
         return candidate if isinstance(candidate, dict) and candidate.get("version") == VERSION else None
 
+    def network_block(self):
+        with self.lock:
+            selected = dict(self.selected)
+            snapshot = self.network
+            block = dict(snapshot or {"candidates": [], "recommended": None, "platform": {}})
+            blocked = ""
+            if self.network_invalid:
+                blocked = "所选连接已变化或无法复核。请重新选择，或取消指定连接。"
+            elif selected["confirmed"] and selected["kind"] not in STARTABLE_ENGINES:
+                blocked = "该方式尚未通过实机验收。请取消指定或改用已识别的隧道。"
+            usable = any(row["kind"] in STARTABLE_ENGINES and row.get("found") and row.get("binding")
+                         for row in block["candidates"])
+            block.update(status="scanned" if snapshot else "not_scanned", selected=selected,
+                         invalidated=self.network_invalid, error=self.network_error,
+                         manual_result=self.manual_result, startable=bool(usable and not blocked),
+                         blocked_reason=blocked)
+            return block
+
+    def scan_network(self, *, force=False):
+        with self.lock:
+            if (not force and self.network is not None
+                    and (time.monotonic() - self.network_at) < NETWORK_SCAN_TTL):
+                return
+        try:
+            snapshot = network_snapshot(platform_obj=self._platform, probe=self._probe)
+            error = ""
+        except (OSError, ValueError, RuntimeError, subprocess.SubprocessError) as exc:
+            snapshot, error = None, str(exc)[:300]
+        with self.lock:
+            self.network, self.network_at, self.network_error = snapshot, time.monotonic(), error
+            self.manual_result = ""
+            if self.selected["confirmed"]:
+                still_present = any(row.get("found") and row["kind"] == self.selected["kind"]
+                                    and self.selected_binding and row.get("binding") == self.selected_binding
+                                    for row in (snapshot or {}).get("candidates", []))
+                if not still_present:
+                    self.network_invalid = True
+                    self.selected["confirmed"] = False
+                    self.selected_binding = None
+
+    def select_network(self, kind, binding=None):
+        if not isinstance(kind, str) or not re.fullmatch(r"[a-z_]{3,16}", kind):
+            raise ValueError("接入方式无效")
+        with self.lock:
+            previous = next((r.get("binding") for r in (self.network or {}).get("candidates", [])
+                             if r["kind"] == kind), None)
+            self.scan_network(force=True)
+            if self.network is None:
+                raise ValueError(self.network_error or "请先识别当前网络")
+            row = next((r for r in self.network["candidates"] if r["kind"] == kind), None)
+            if not row or not row.get("found") or not row.get("binding"):
+                raise ValueError("当前网络没有该接入方式，请重新识别")
+            if (binding is not None and binding != row["binding"]) or (previous and previous != row["binding"]):
+                raise ValueError("连接在选择期间发生变化，请核对最新识别结果")
+            self.engine = "tun" if kind in STARTABLE_ENGINES else "app_proxy"
+            self.adapter_kind = kind
+            self.selected_binding, self.network_invalid = row["binding"], False
+            self.selected = {"kind": kind, "engine": self.engine, "confirmed": True}
+
+    def reset_network(self):
+        self.engine, self.adapter_kind = "tun", "tunnel"
+        self.selected = {"kind": "tunnel", "engine": "tun", "confirmed": False}
+        self.selected_binding, self.network_invalid, self.manual_result = None, False, ""
+
+    def observe_use(self, phase):
+        """A receipt proves a past check. Only this live child can attest continued use."""
+        if phase in ("opening", "ready", "connected", "blocked", "failed"):
+            self.use_signal = phase
+        if phase in ("ready", "connected", "heartbeat"):
+            self.use_seen = time.monotonic()
+
+    def current_use(self, progress):
+        if not (self.active and self.job.get("action") == "protect" and self.job["status"] == "running"
+                and self.start_job is self.job and self.session_child is not None and self.session_control is not None):
+            return None
+        phase = self.use_signal
+        if phase not in ("ready", "connected", "blocked"):
+            return None
+        proof = progress or {}
+        if self.job.get("stopping") or proof.get("checks", {}).get("stop", {}).get("status") == "incomplete":
+            phase = "stopping"
+        elif phase != "blocked" and (
+                time.monotonic() - self.use_seen > 15 or proof.get("version") != VERSION
+                or proof.get("kind") != "macos_desktop_progress" or proof.get("workflow") != "one_click"
+                or not proof.get("protection", {}).get("started_utc")
+                or proof.get("protection", {}).get("phase") != phase
+                or proof.get("checks", {}).get("verify", {}).get("status") != "pass"):
+            phase = "unconfirmed"
+        return {"phase": phase, "id": self.use_id}
+
     def state(self):
         with self.lock:
             health, receipt, history = self.reports()
@@ -3247,24 +3794,34 @@ class DashboardState:
             if self.start_job is not None:
                 receipt = None
                 ended = self.start_job["status"] == "error" or (
-                    self.start_job.get("action") == "acceptance" and self.start_job["status"] == "done")
+                    self.start_job.get("action") in ("acceptance", "protect") and self.start_job["status"] == "done")
                 scope = "unavailable" if ended else "pending"
                 candidate = self._start_receipt_report()
                 if candidate is not None:
                     if candidate.get("kind") == "macos_desktop_execution":
                         receipt, scope = candidate, "current"
-                    elif candidate.get("kind") == "macos_desktop_progress" and self.start_job.get("action") == "acceptance":
+                    elif candidate.get("kind") == "macos_desktop_progress" and self.start_job.get("action") in ("acceptance", "protect"):
                         progress = candidate
             try:
                 installed = bool(runtime.find_sing_box())
             except (OSError, RuntimeError, ValueError):
                 installed = False
+            session = {"owns": self.active, "active": self.active,
+                       "supervisor": self.session_child is not None,
+                       "engine": getattr(self, "engine", "tun"),
+                       "adapter_kind": getattr(self, "adapter_kind", "tunnel")}
+            use = self.current_use(progress)
+            if use:
+                session["protection"] = use
             return {"version": VERSION, "platform": platform.system(), "mode": "本机控制台",
                     "health": health, "assessment": receipt, "assessment_scope": scope, "acceptance_progress": progress,
                     "history": history, "plan": self.plan,
+                    "protection_status": protection_status(
+                        plan=self.plan, session=session, receipt=receipt, scope=scope, progress=progress),
                     "vpn_preflight": self.vpn_preflight if platform.system() == "Darwin" else None,
                     "job": {**self.job, "text": list(self.job["text"])},
-                    "session": {"owns": self.active, "active": self.active},
+                    "session": session,
+                    "network": self.network_block(),
                     "deps": {"python": platform.python_version(), "sing_box": installed,
                              "install": runtime.install_hint(platform.system())}}
 
@@ -3273,6 +3830,8 @@ class DashboardState:
         op = data.get("action")
         if not isinstance(op, str):
             raise ValueError("操作无效")
+        if "us_plan" in data and (op != "protect" or platform.system() != "Darwin"):
+            raise ValueError("美国环境只支持 Mac 一键启动保护")
         with self.lock:
             if op == "answer":
                 prompt = self.job["prompt"]
@@ -3284,40 +3843,86 @@ class DashboardState:
                 self.child.stdin.flush()
                 self.job["prompt"] = None
                 return
-            if op not in {"check","preview","apply","rollback","start","acceptance","verify","stop","setup","vpn_check"}:
+            if op not in {"check","preview","apply","rollback","start","acceptance","protect","verify","stop","setup","vpn_check","network_scan","network_select","network_reset","network_manual"}:
                 raise ValueError("未知操作")
-            opening = op in ("start", "acceptance")
-            if op == "acceptance" and platform.system() != "Darwin":
+            if op.startswith("network_") and (self.job["status"] == "running" or self.active):
+                raise ValueError("请先完成当前操作或恢复网络，再调整接入方式")
+            if op == "network_reset":
+                self.reset_network()
+                return
+            if op == "network_manual":
+                self.manual_result = ""
+                self.manual_result = manual_network_check(data, self._platform, self._probe)
+                return
+            if op == "network_scan":
+                self.scan_network(force=True)
+                return
+            if op == "network_select":
+                if data.get("confirmed") is not True:
+                    raise ValueError("此操作需要在页面确认")
+                self.select_network(data.get("kind"), data.get("binding"))
+                return
+            opening = op in ("start", "acceptance", "protect")
+            if op in ("acceptance", "protect") and platform.system() != "Darwin":
                 raise ValueError("一键验收目前适用于 macOS")
-            if op == "stop" and self.job["status"] == "running" and self.job.get("action") == "acceptance" and (
-                    platform.system() == "Darwin" and self.active and self.session_control is not None):
+            if (op == "stop" and self.job["status"] == "running"
+                    and self.job.get("action") in ("acceptance", "protect") and platform.system() == "Darwin"
+                    and self.active and self.session_control is not None):
                 progress = self._start_receipt_report()
-                if (isinstance(progress, dict) and progress.get("kind") == "macos_desktop_progress"
-                        and progress.get("waiting_for_exit") is True):
+                use = self.current_use(progress)
+                waiting = (isinstance(progress, dict) and progress.get("kind") == "macos_desktop_progress"
+                           and progress.get("waiting_for_exit") is True)
+                if use or waiting:
                     if data.get("confirmed") is not True:
                         raise ValueError("此操作需要在页面确认")
+                    if use and (not self.use_id or data.get("protection_id") != self.use_id):
+                        raise ValueError("本轮保护已变化，请刷新总览再操作")
+                    job = self.job
+                    if job.get("stopping") or (use and use["phase"] == "stopping"):
+                        raise ValueError("正在恢复，请勿重复操作")
+                    job["stopping"] = True
+                    job.pop("stop_error", None)
                     def stop_active_acceptance():
                         try:
-                            self.run_child("stop", self.job)
+                            self.run_child("stop", job)
                         except Exception as exc:
                             with self.lock:
-                                self.job["text"].append(str(exc)[:400])
-                                del self.job["text"][:-45]
+                                job["stop_error"] = str(exc)[:400]
+                                job["text"].append(job["stop_error"])
+                                del job["text"][:-45]
+                        finally:
+                            with self.lock:
+                                job["stopping"] = False
                     threading.Thread(target=stop_active_acceptance, daemon=True).start()
                     return
             if self.job["status"] == "running":
                 raise ValueError("请先完成正在执行的操作")
-            if op in {"apply","rollback","start","acceptance","verify","stop"} and data.get("confirmed") is not True:
+            if op == "stop" and "protection_id" in data:
+                raise ValueError("原保护会话已结束，请刷新总览")
+            if op in {"apply","rollback","start","acceptance","protect","verify","stop"} and data.get("confirmed") is not True:
                 raise ValueError("此操作需要在页面确认")
-            if op in {"start","acceptance","apply","rollback","setup"} and self.active:
+            if op in {"start","acceptance","protect","apply","rollback","setup"} and self.active:
                 raise ValueError("请先停止本页面管理的隔离会话")
             if op in {"verify", "stop"} and platform.system() == "Darwin" and not (
                     self.active and self.session_child is not None and self.session_control is not None):
                 raise ValueError("当前工作台没有持有本轮启动授权")
+            if opening:
+                if self.selected["confirmed"]:
+                    self.scan_network(force=True)
+                blocked = self.network_block()["blocked_reason"]
+                if blocked:
+                    raise ValueError(blocked)
+                if data.get("network_binding") != self.selected_binding:
+                    raise ValueError("接入方式已改变，请使用当前总览重新确认")
             if opening and (not self.plan or self.edits is None):
                 raise ValueError("启动前需要完成本机配置预览，请先重新扫描")
-            if op == "acceptance" and data.get("plan_id") != self.plan["id"]:
+            if op in ("acceptance", "protect") and data.get("plan_id") != self.plan["id"]:
                 raise ValueError("一键验收的授权方案已变化，请使用当前预览")
+            if "us_plan" in data:
+                regional = self.plan.get("us_settings") or {}
+                if (not isinstance(data["us_plan"], str) or not re.fullmatch("[0-9a-f]{64}", data["us_plan"])
+                        or data["us_plan"] != regional.get("id") or mac_region.preview() != regional):
+                    raise ValueError("时区、地区或输入法已变化。请重新预览后再启动")
             if "apply_plan_id" in data:
                 if (not opening or not self.plan or not self.edits or
                         data["apply_plan_id"] != self.plan["id"]):
@@ -3330,9 +3935,13 @@ class DashboardState:
                 if op == "apply" and not self.edits or op == "rollback" and not self.transaction:
                     raise ValueError("没有对应的待处理事务")
             job = {"action": op, "status": "running", "text": [], "prompt": None, "last_error": ""}
+            if "us_plan" in data:
+                job["us_plan"] = data["us_plan"]
             self.job = job
             if opening and platform.system() == "Darwin":
                 self.start_job, self.start_receipt = job, None
+                self.use_id = secrets.token_urlsafe(18) if op == "protect" else None
+                self.use_signal, self.use_seen = None, 0.0
             edits = self.edits if op == "apply" or "apply_plan_id" in data else None
             threading.Thread(target=self.work, args=(op, job, edits, self.transaction), daemon=True).start()
 
@@ -3346,12 +3955,14 @@ class DashboardState:
                 if platform.system() == "Darwin":
                     wait_for_claude_exit(inform=progress)
                 optimizer.optimize(authorized_plan=authorized_edits)
-                if op in ("start", "acceptance"):
+                if op in ("start", "acceptance", "protect"):
                     progress("已备份本次方案中的文件并完成配置读回校验，开始隔离预检。")
             if op in {"preview","apply","rollback"}:
                 if op == "rollback":
                     optimizer.rollback(authorized_transaction=authorized_transaction)
                 self.preview(op)
+                if op == "preview" and not self.active:
+                    self.scan_network(force=True)
                 message = {"apply": "配置已备份、写入并读回校验", "rollback": "原文件已恢复并校验 SHA-256",
                            "preview": "差异预览已更新"}[op]
                 job["text"].append(message)
@@ -3359,7 +3970,7 @@ class DashboardState:
                 try:
                     self.run_child(op, job)
                 finally:
-                    if op in ("check","start","acceptance"):
+                    if op in ("check","start","acceptance","protect"):
                         self.preview(op)
             with self.lock:
                 if op == "stop":
@@ -3368,7 +3979,7 @@ class DashboardState:
         except Exception as exc:
             with self.lock:
                 job.update(status="error", last_error=str(exc)[:400], prompt=None)
-                if op in {"apply","rollback","preview"} or (op in ("start", "acceptance") and authorized_edits and self.edits == authorized_edits):
+                if op in {"apply","rollback","preview"} or (op in ("start", "acceptance", "protect") and authorized_edits and self.edits == authorized_edits):
                     self.plan = None
 
     def run_child(self, op, job):
@@ -3383,7 +3994,7 @@ class DashboardState:
                     job["text"].append(message[:500])
                     del job["text"][:-45]
             with channel:
-                if op == "stop":
+                if op == "stop" and job.get("action") != "protect":
                     wait_for_claude_exit(inform)
                 if session_command(channel, op, inform):
                     raise RuntimeError(job["text"][-1] if job["text"] else "操作未通过")
@@ -3392,7 +4003,7 @@ class DashboardState:
             return
         with contextlib.ExitStack() as handles:
             channel = worker_end = None
-            if platform.system() == "Darwin" and op in ("start", "acceptance"):
+            if platform.system() == "Darwin" and op in ("start", "acceptance", "protect"):
                 channel, worker_end = socket.socketpair(socket.AF_UNIX, socket.SOCK_STREAM)
                 handles.enter_context(channel)
                 handles.enter_context(worker_end)
@@ -3402,6 +4013,19 @@ class DashboardState:
         cmd = [sys.executable, "-I", "-B", "-u", str(Path(__file__).resolve()), "--page-task", op]
         options = {}
         child_env = {**os.environ, "PYTHONIOENCODING": "utf-8"}
+        child_env.pop("CLAUDE_CARE_US_PLAN", None)
+        if op == "protect" and job.get("us_plan"):
+            child_env["CLAUDE_CARE_US_PLAN"] = job["us_plan"]
+        if op in ("start", "acceptance", "protect"):
+            child_env.pop("CLAUDE_CARE_TUNNEL_ID", None)
+            with self.lock:
+                selected, binding = dict(self.selected), self.selected_binding
+            if selected.get("confirmed") is True:
+                if not binding or selected["kind"] != "tunnel":
+                    raise ValueError("未确认活动隧道，本次启动已取消")
+                child_env["CLAUDE_CARE_TUNNEL_ID"] = binding
+                child_env["CLAUDE_CARE_ENGINE"] = selected.get("engine") or "tun"
+                child_env["CLAUDE_CARE_ADAPTER"] = selected.get("kind") or "tunnel"
         windows_receipt = None
         if platform.system() == "Windows" and op == "start":
             windows_receipt = secrets.token_hex(32)
@@ -3424,13 +4048,17 @@ class DashboardState:
                 if not line:
                     continue
                 with self.lock:
+                    if line.startswith("CC-USE "):
+                        if op == "protect" and self.start_job is job and self.session_child is child:
+                            self.observe_use(line[7:])
+                        continue
                     if line.startswith("CC-WINDOWS-READY "):
                         if windows_receipt and line == "CC-WINDOWS-READY " + windows_receipt:
                             ready = self.active = True
                         continue
                     if line.startswith("CC-RECEIPT "):
                         name = line[11:]
-                        if (op in ("start", "acceptance") and self.start_job is job
+                        if (op in ("start", "acceptance", "protect") and self.start_job is job
                                 and re.fullmatch(r"health-[0-9]{8}T[0-9]{6}Z-[\w-]{1,32}\.json", name)):
                             if self.start_receipt in (None, name):
                                 self.start_receipt = name
@@ -3439,7 +4067,7 @@ class DashboardState:
                     elif not line.startswith(("CC-DIAG ", "CC-STEP ")):
                         job["text"].append(line[:500])
                         del job["text"][:-45]
-                    if channel is not None and op in ("start", "acceptance") and (
+                    if channel is not None and op in ("start", "acceptance", "protect") and (
                             line.startswith("READY —") or re.match(r"utun\d+ 隔离已就绪", line)):
                         ready = True
                         self.active = True
@@ -3624,62 +4252,44 @@ def run_dashboard(view):
 
 
 # The R30 dashboard is a separately licensed web client (GPL-3.0-only).
-# Its complete editable HTML/CSS/JS is kept here to ship the 22-file distribution.
+# Keep the editable HTML/CSS/JS together in the source distribution.
 DASHBOARD_HTML = r'''<!doctype html>
 <!-- Visual template adapted from Wanxiang Claude Care R30, assets/dashboard.html.
 SPDX-License-Identifier: GPL-3.0-only (visual template). Upstream dashboard SHA-256: f21328a30733db8aa633033893559394fdb69656ccfd644ec13884328abe036f.
-Modified by Claude Care OSS contributors through 2026-12-05: local-only HTTP API, OSS workflow, evidence bindings and project wordmark. See the distributed LICENSE. -->
+Modified by Claude Care OSS contributors through 2026-12-12: local-only HTTP API, OSS workflow, scoped results and simplified dashboard. See the distributed LICENSE. -->
 <html lang="zh-CN">
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <meta http-equiv="Content-Security-Policy" content="default-src 'none'; style-src 'unsafe-inline'; script-src 'unsafe-inline'; img-src data:; base-uri 'none'; form-action 'none'; connect-src 'self'"><meta name="referrer" content="no-referrer">
-<title>Claude Care OSS · 网络环境诊断</title>
+<title>万象格 Claude Care OSS · 网络环境诊断</title>
 <style>
 
 :root {
   color-scheme: light;
-  --bg: #edf4ff;
-  --panel: #fff;
-  --field: #f5f9ff;
-  --line: #d5e3f5;
-  --text: #17263b;
-  --muted: #52647c;
-  --accent: #245d9d;
-  --action: #1d528d;
-  --good: #17624b;
-  --good-bg: #e0f5eb;
-  --warn: #824900;
-  --warn-bg: #fff0d6;
-  --subtle: #e7f0ff;
+  --bg:#fff; --panel:#fff; --field:#f6f6f7; --line:#e5e5e6;
+  --text:#161618; --muted:#646469; --accent:#2e3034; --action:#171718;
+  --good:#12654d; --good-bg:#e3f7ee; --warn:#93470c; --warn-bg:#fff0db;
+  --subtle:#eaeaec; --bad:#b12927; --focus:#3767ae;
 }
 :root[data-theme="dark"] {
   color-scheme: dark;
-  --bg: #0b1420;
-  --panel: #111e2d;
-  --field: #0c1724;
-  --line: #2a3c51;
-  --text: #f1f4f8;
-  --muted: #aebed1;
-  --accent: #f0ce94;
-  --action: #ecc78e;
-  --good: #a4e7cf;
-  --good-bg: #173a33;
-  --warn: #ffd291;
-  --warn-bg: #49361e;
-  --subtle: #213045;
+  --bg:#101011; --panel:#171718; --field:#1c1c1e; --line:#323235;
+  --text:#fafafa; --muted:#b4b4ba; --accent:#e5e5e7; --action:#fafafa;
+  --good:#8ce2b9; --good-bg:#16352c; --warn:#ffcb8c; --warn-bg:#432e1a;
+  --subtle:#2d2d31; --bad:#ff928d; --focus:#a3c8ff;
 }
 * { box-sizing: border-box; }
 body {
   margin: 0;
   background: var(--bg);
   color: var(--text);
-  font: 15px/1.65 Inter, "PingFang SC", "Microsoft YaHei", system-ui, sans-serif;
+  font: 14px/1.6 -apple-system, BlinkMacSystemFont, "PingFang SC", "Microsoft YaHei", system-ui, sans-serif;
 }
 button, input, select { font: inherit; }
 button { cursor: pointer; }
 a { color: var(--accent); text-underline-offset: .2em; }
-:focus-visible { outline: 2px solid var(--accent); outline-offset: 3px; }
+:focus-visible { outline: 2px solid var(--focus); outline-offset: 3px; }
 header { background: var(--panel); border-bottom: 1px solid var(--line); }
 nav, main { width: min(1120px, 100%); margin: auto; padding-inline: 24px; }
 nav { min-height: 64px; display: flex; align-items: center; gap: 24px; }
@@ -3873,12 +4483,12 @@ footer { padding: 0 0 20px; color: var(--muted); font-size: 12px; }
 .workspace .table-wrap th { background: var(--field); }
 .workspace .table-wrap td { padding-block: 10px; }
 @media (max-width: 1190px) {
-  .shell { grid-template-columns: 176px minmax(0, 1fr); }
+  .shell { grid-template-columns: 184px minmax(0, 1fr); }
   .workspace { padding-inline: 16px; }
   .ip-summary-grid { grid-template-columns: repeat(2, minmax(0, 1fr)); }
 }
 @media (max-width: 950px) {
-  .shell { grid-template-columns: 155px minmax(0, 1fr); }
+  .shell { grid-template-columns: 160px minmax(0, 1fr); }
   .workspace .metrics { grid-template-columns: repeat(2, minmax(0,1fr)); }
   .workspace .metrics .metric:last-child:nth-child(odd) { grid-column: 1 / -1; }
 }
@@ -3908,49 +4518,219 @@ button:disabled {cursor:not-allowed;opacity:.6}
 #chart-empty {color:var(--muted);margin:18px}
 #monitor-chart text {font:12px system-ui; fill:var(--muted)}
 .actions {display:flex;gap:8px;flex-wrap:wrap;margin:10px 0}
-#workflow-config {font-weight:700}
 #workflow-results:empty {display:none}
 #desktop-panel .button {min-height:40px}
 #panel-feedback {min-height:0;font-size:13px}
 .coverage-table,.table-wrap table {width:100%}
 #history-details button {white-space:nowrap}
 
+#access-modes { margin:12px 0; }
+#access-modes summary { color:var(--accent); cursor:pointer; font-weight:600; padding:8px 0; }
+#net-modes > div { padding:9px 0; border-bottom:1px solid var(--line); overflow-wrap:anywhere; }
+#net-modes button { margin:6px 0 0; display:block; }
+#net-manual { display:flex; flex-wrap:wrap; align-items:center; gap:10px; padding-top:10px; }
+#net-manual input { width:13em; }
+#net-note, #net-response { color:var(--muted); margin:8px 0; overflow-wrap:anywhere; }
+#net-response[data-error="yes"] { color:var(--warn); }
+#net-reset-inline { margin-left:8px; }
+/* Keep the daily action and both outcomes visible without opening diagnostics. */
+.primary { display:flex; flex-direction:column; align-self:start; position:sticky; top:0; height:100vh; overflow:auto; background:var(--field); }
+.brand-row { display:flex; align-items:center; gap:8px; margin:0 4px 16px; }
+.primary .brand { display:block; font-size:15px; line-height:1.35; letter-spacing:.02em; padding:0; margin:0; }
+.primary .brand span { display:block; color:var(--muted); font-size:11px; font-weight:550; letter-spacing:0; }
+#us-choice { margin:0 0 16px; font-size:13px; }
+#us-choice label { display:inline-flex; gap:7px; align-items:center; cursor:pointer; font-weight:600; }
+#us-choice input { margin:0; accent-color:var(--action); }
+#us-help,#us-status { display:block; margin:5px 0 0; line-height:1.65; font-size:12px; color:var(--muted); }
+#us-status[data-warning="yes"] { color:var(--bad); }
+#us-status:empty { display:none; }
+.brand-mark,.product-icon { display:inline-grid; place-items:center; flex:none; }
+.brand-mark { width:26px; height:26px; border-radius:7px; color:var(--panel); background:var(--action); }
+.brand-mark svg { width:18px; height:18px; }
+.primary a,.app-meta,.topbar-title,.report-menu summary,.launch-head,.result-title { display:flex; align-items:center; gap:9px; }
+.primary a { padding:6px 9px; margin-block:2px; color:var(--accent); }
+.primary a[aria-current="page"] { box-shadow:inset 0 0 0 1px var(--line); font-weight:600; color:var(--text); }
+.nav-group { margin-top:19px; font-size:12px; }
+.app-meta { margin-top:auto; padding:20px 8px 0; color:var(--muted); font-size:12px; }
+.topbar { padding:6px 20px; min-height:46px; gap:10px; background:var(--bg); }
+.topbar-title { margin-right:auto; color:var(--muted); font-size:13px; font-weight:500; }
+.topbar .theme { margin:0; }
+.report-menu { margin:0; position:relative; }
+.report-menu summary { font-size:12px; gap:6px; padding:4px 7px; border-radius:6px; list-style:none; }
+.report-menu summary::-webkit-details-marker,.disclosures summary::-webkit-details-marker,#more-evidence>summary::-webkit-details-marker { display:none; }
+.report-meta { position:absolute; right:0; z-index:4; top:36px; display:grid; width:min(275px,72vw); border:1px solid var(--line); padding:14px; border-radius:10px; background:var(--panel); box-shadow:0 8px 24px #0002; grid-template-columns:minmax(0,1fr); }
+.report-meta .stamp { text-align:left; }
+.report-meta select { width:100%; color:inherit; background:var(--field); border:1px solid var(--line); border-radius:6px; padding:6px; }
+.workspace { max-width:1250px; justify-self:center; padding-inline:clamp(22px,4vw,60px); }
+.workspace .hero { padding:clamp(22px,4vw,52px) 0 22px; }
+.workspace .hero h1 { font-size:25px; margin-bottom:6px; }
+#desktop-panel { margin:0; }
+.console { display:grid; grid-template-columns:minmax(0,1.45fr) minmax(288px,1fr); padding:0; overflow:hidden; box-shadow:0 1px 3px #00000007; }
+.launch,.inspector { padding:clamp(19px,2.2vw,32px); min-width:0; overflow-wrap:anywhere; }
+.launch-head { gap:10px; flex-wrap:wrap; }
+.launch h2,.result-title h2 { font-size:17px; margin:0; letter-spacing:-.2px; }
+.product-icon { width:36px; height:36px; background:var(--field); border:1px solid var(--line); border-radius:10px; }
+.product-icon svg { width:23px; height:23px; }
+#session-badge { display:flex; gap:6px; align-items:center; margin-left:auto; font-size:12px; color:var(--muted); }
+#session-badge:before,.prechecks p:before { content:""; width:6px; height:6px; border-radius:50%; background:currentColor; opacity:.65; flex:none; }
+#session-badge[data-live="yes"] { color:var(--good); }
+#session-scope,#session-hint,#result-source,#sample-summary { font-size:13px; color:var(--muted); line-height:1.75; margin:14px 0 0; }
+.prechecks { margin-block:17px 21px; }
+.prechecks p { display:flex; align-items:baseline; gap:10px; margin:5px 0; font-size:13px; }
+#session-plan { padding:12px; background:var(--warn-bg); border-radius:7px; margin-bottom:15px; max-height:320px; overflow:auto; }
+#session-plan h3,#session-plan p { margin:0 0 5px; font-size:13px; }
+#session-plan h3 { font-weight:600; }
+#session-plan-files { overflow-wrap:anywhere; }
+#acceptance-actions { margin:0; }
+#session-acceptance { display:flex; align-items:center; justify-content:center; gap:9px; padding:9px 22px; font-size:14px; font-weight:600; }
+#session-acceptance:before { content:""; border-left:9px solid; border-block:6px solid transparent; }
+#session-hint { margin-top:9px; color:var(--accent); }
+#protected-stop { font-size:14px; padding-inline:20px; margin-top:18px; }
+#session-badge[data-live=warning] { color:var(--bad); }
+#test-only { margin-bottom:16px; }
+#test-only button { margin-top:6px; }
+#session-hint:empty,#sample-summary:empty { display:none; }
+#session-progress summary { color:var(--muted); font-size:12px; }
+#session-progress #panel-prompt input { min-width:0; max-width:100%; }
+.inspector { border-left:1px solid var(--line); background:var(--field); }
+.result-title { min-height:36px; }
+.result-title h2 { font-size:15px; }
+.result-title svg { width:19px; height:19px; }
+#result-source { margin-top:4px; font-size:12px; font-variant-numeric:tabular-nums; }
+.inspector .kv { margin-top:15px; }
+.inspector .kv>div { padding:13px 0; gap:8px; }
+.inspector .kv dt { color:var(--text); }
+.inspector .kv dd { color:var(--muted); font-weight:550; }
+.inspector dd[data-tone=pass] { color:var(--good); }
+.inspector dd[data-tone=fail] { color:var(--bad); }
+#sample-summary { border-top:1px solid var(--line); padding-top:12px; margin:0; font-size:12px; }
+.disclosures { margin-top:16px; }
+.disclosures>details,#more-evidence { margin:0; border-bottom:1px solid var(--line); }
+.disclosures>details[open],#more-evidence[open] { padding-bottom:12px; }
+.disclosures>details>summary,#more-evidence>summary { padding:13px 4px; list-style:none; display:flex; align-items:center; justify-content:space-between; gap:12px; }
+.disclosures>details>summary:after,#more-evidence>summary:after { content:""; width:6px; height:6px; margin-right:6px; border-right:1.5px solid; border-bottom:1.5px solid; transform:rotate(-45deg); flex:none; }
+.disclosures>details[open]>summary:after,#more-evidence[open]>summary:after { transform:rotate(45deg); }
+.disclosures summary:hover,#more-evidence>summary:hover,.report-menu summary:hover,.theme:enabled:hover { background:var(--subtle); }
+.button:enabled:hover { opacity:.85; }
+#manual-controls>details { padding-left:10px; border-left:2px solid var(--line); }
+#manual-controls>details>summary { font-weight:550; padding:6px 0; }
+@media(max-width:1000px) {
+  .workspace { padding-inline:18px; }
+  .console { grid-template-columns:minmax(0,1.3fr) minmax(250px,1fr); }
+  .primary { padding-inline:8px; }
+  .primary .brand { font-size:12px; }
+  .brand-row { gap:5px; margin-inline:0; }
+  .app-meta { padding-inline:4px; font-size:11px; }
+}
+@media(max-width:820px) {
+  .console { grid-template-columns:minmax(0,1fr); }
+  .inspector { border-left:none; border-top:1px solid var(--line); }
+  .inspector .kv>div { padding-block:9px; }
+}
+@media(max-width:630px) {
+  .primary { position:static; height:auto; padding:8px 12px; }
+  .app-meta,.primary a svg { display:none; }
+  .brand-row { margin-bottom:7px; }
+  .brand-mark { width:21px; height:21px; }
+  .primary .brand span { display:inline; }
+  .primary a { font-size:12px; padding-inline:7px; }
+  .topbar,.workspace { padding-inline:13px; }
+  .workspace .hero { padding:17px 0; }
+  .workspace .hero h1 { font-size:21px; }
+  .launch,.inspector { padding:16px; }
+  #session-acceptance,#protected-stop { width:100%; }
+  .launch-head { gap:7px; }
+  .launch h2 { font-size:15px; }
+  #session-badge { font-size:11px; }
+}
 </style>
 </head>
 <body>
 <div class="shell">
 <aside class="primary" aria-label="工作台主导航">
-  <div class="brand">Claude Care OSS</div>
+  <div class="brand-row"><span class="brand-mark"><svg aria-hidden="true" width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linejoin="round" stroke-linecap="round"><path d="M12 2 21 5.8v5.5c0 5.1-4.1 8.5-9 10.7-4.9-2.2-9-5.6-9-10.7V5.8Z M6.8 12h2.6l1.8-4.4 2.2 8.2 1.6-3.8h2.2"/></svg></span><div class="brand">万象格 <span>Claude Care OSS</span></div></div>
   <div class="primary-links">
-    <p class="nav-group">检测与优化</p>
-    <a href="#overview" data-page="overview">运行总览</a>
-    <a href="#ip" data-page="ip">网络与检测</a>
-    <a href="#claude" data-page="claude">配置与隔离</a>
-    <p class="nav-group">报告与系统</p>
-    <a href="#history" data-page="history">历史报告</a>
-    <a href="#settings" data-page="settings">系统设置</a>
+    <p class="nav-group">工作台</p>
+    <a href="#overview" data-page="overview"><svg aria-hidden="true" width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linejoin="round" stroke-linecap="round"><path d="M3 3h7v7H3zM14 3h7v7h-7zM3 14h7v7H3zM14 14h7v7h-7z"/></svg>运行总览</a>
+    <a href="#ip" data-page="ip"><svg aria-hidden="true" width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linejoin="round" stroke-linecap="round"><path d="M21.5 12a9.5 9.5 0 1 1-19 0 9.5 9.5 0 1 1 19 0M3 12h18M12 2.5c-5.5 4.7-5.5 14.3 0 19 5.5-4.7 5.5-14.3 0-19"/></svg>网络与检测</a>
+    <a href="#claude" data-page="claude"><svg aria-hidden="true" width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linejoin="round" stroke-linecap="round"><path d="M3 7h3m6 0h9M3 17h9m6 0h3M12 7a3 3 0 1 1-6 0 3 3 0 1 1 6 0M18 17a3 3 0 1 1-6 0 3 3 0 1 1 6 0"/></svg>配置与隔离</a>
+    <p class="nav-group">管理</p>
+    <a href="#history" data-page="history"><svg aria-hidden="true" width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linejoin="round" stroke-linecap="round"><path d="M3 4v6h6M3 10a9 9 0 1 1 1.1 7M12 7v5l3.5 2.5"/></svg>历史报告</a>
+    <a href="#settings" data-page="settings"><svg aria-hidden="true" width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linejoin="round" stroke-linecap="round"><path d="M9.5 2h5l.6 2.6 2 .95 2.6-.9 2.2 4-2 1.75v3.2l2 1.75-2.2 4-2.6-.9-2 .95-.6 2.6h-5l-.6-2.6-2-.95-2.6.9-2.2-4 2-1.75v-3.2l-2-1.75 2.2-4 2.6.9 2-.95ZM15.5 12a3.5 3.5 0 1 1-7 0 3.5 3.5 0 1 1 7 0"/></svg>系统设置</a>
   </div>
+  <div class="app-meta"><svg aria-hidden="true" width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linejoin="round" stroke-linecap="round"><path d="M4 4h16q2 0 2 2v10q0 2-2 2H4q-2 0-2-2V6q0-2 2-2M12 18v3M8 21h8"/></svg><span id="app-version">万象格 Claude Care OSS</span></div>
 </aside>
 <header class="topbar">
-  <div class="topbar-title">Claude 环境安全与网络诊断系统</div>
+  <div class="topbar-title"><svg aria-hidden="true" width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linejoin="round" stroke-linecap="round"><path d="M4 4h16q2 0 2 2v12q0 2-2 2H4q-2 0-2-2V6q0-2 2-2M9 4v16"/></svg><span id="platform-title">本机工作台</span></div>
+  <details class="report-menu"><summary><svg aria-hidden="true" width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linejoin="round" stroke-linecap="round"><path d="M12 3v11m-4-4 4 4 4-4M4 15v4q0 2 2 2h12q2 0 2-2v-4"/></svg>导出报告</summary>
+    <div class="report-meta"><div class="stamp" id="stamp"></div><label for="export-scope">导出范围</label><select id="export-scope"><option value="share">分享摘要（脱敏）</option><option value="private">本机私密完整报告</option><option value="visual">本机私密可视化页面</option></select><button class="button" id="export-report">下载脱敏摘要</button></div>
+  </details>
   <button class="theme" id="theme" type="button" aria-pressed="false">深色</button>
 </header>
 <main class="workspace" id="workspace">
 <div class="hero">
-  <div><h1 id="page-title">环境检测</h1><p id="page-description">按检测面与能力分类查看结果及证据。</p></div>
-  <div class="report-meta"><div class="stamp" id="stamp"></div><label for="ip-surface">IP 来源</label><select id="ip-surface"><option>本机体检</option></select><label for="ip-route">归属对象</label><select id="ip-route"><option>当前观测出口</option></select><label for="export-scope">导出范围</label><select id="export-scope"><option value="share">分享摘要（脱敏）</option><option value="private">本机私密完整报告</option><option value="visual">本机私密可视化页面</option></select><button class="button" id="export-report">下载脱敏摘要</button></div>
+  <div><h1 id="page-title">运行总览</h1><p id="page-description"></p></div>
 </div>
 <section id="desktop-panel" data-workspace="overview claude">
-  <div class="section-head"><h2>一键检测与桌面防泄漏优化</h2></div>
-  <div class="card panel">
-    <p id="workflow-config" role="status">正在自动检查本机配置…</p>
-    <p id="workflow-connection" hidden></p>
-    <p id="session-scope"></p>
-    <div id="session-plan" hidden><h3>本轮将修改的配置</h3><p id="session-plan-scope">点击检测并优化将授权备份原文件、移除所列字段并读回校验。</p><div id="session-plan-files"></div></div>
-    <div class="actions" id="acceptance-actions" hidden><button class="button" id="session-acceptance" data-action="acceptance" aria-describedby="session-scope" disabled>一键检测并优化</button></div>
+  <div class="console card">
+    <div class="launch">
+      <div class="launch-head"><span class="product-icon"><svg aria-hidden="true" width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linejoin="round" stroke-linecap="round"><path d="M12 2 21 5.8v5.5c0 5.1-4.1 8.5-9 10.7-4.9-2.2-9-5.6-9-10.7V5.8Z M6.8 12h2.6l1.8-4.4 2.2 8.2 1.6-3.8h2.2"/></svg></span><h2>Claude Desktop</h2><span id="session-badge">读取中</span></div>
+      <p id="session-scope"></p>
+      <div class="prechecks">
+        <p id="workflow-connection" hidden></p>
+        <p id="workflow-config" role="status">正在自动检查本机配置…</p>
+      </div>
+      <button type="button" class="theme" id="net-reset-inline" hidden>取消指定连接</button>
+    <div id="session-plan" hidden><h3>本轮将修改的配置</h3><p id="session-plan-scope">点击修复并启动保护将授权备份原文件、移除所列字段并读回校验。</p><div id="session-plan-files"></div></div>
+    <div id="us-choice" hidden>
+      <label><input type="checkbox" id="us-enabled" aria-describedby="us-help" autocomplete="off">本次临时使用美国环境</label>
+      <small id="us-help"></small>
+    </div>
+    <div class="actions" id="acceptance-actions" hidden><button class="button" id="session-acceptance" data-action="protect" aria-describedby="session-scope" disabled>一键启动保护</button>
+      <button class="button" id="protected-stop" data-action="stop" aria-describedby="session-scope" hidden disabled>停止保护</button></div>
     <p id="session-hint" role="status" aria-live="polite"></p>
-    <dl class="kv" id="workflow-results" aria-label="本轮实测结果"></dl>
-    <div id="session-progress"></div>
+    <p id="us-status" role="status"></p>
+    <div id="session-progress">
+  <div id="job-feedback">
+  <p class="notice" id="panel-feedback" role="alert" hidden></p>
+  <form id="panel-prompt" hidden><label for="panel-answer" id="prompt-message"></label><input id="panel-answer" type="text" autocomplete="off" spellcheck="false" aria-describedby="prompt-hint"><button type="submit" class="button" id="prompt-send">提交选择</button><small id="prompt-hint">请按操作提示选择。管理员密码只在操作系统的认证窗口输入。</small></form>
+  <details id="detection-details" hidden><summary>查看本轮操作进度</summary><ol class="detection-progress" id="panel-stages"></ol></details>
+  </div>
+    </div>
+    </div>
+    <div class="inspector" role="region" aria-labelledby="result-heading">
+      <div class="result-title"><svg aria-hidden="true" width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linejoin="round" stroke-linecap="round"><path d="M2 12h5l3-9 4 18 3-9h5"/></svg><h2 id="result-heading">检测结果</h2></div>
+      <p id="result-source"></p>
+      <dl class="kv" id="workflow-results" aria-label="本轮实测结果" aria-live="polite"></dl>
+      <dl class="kv" id="previous-results" aria-label="历史结果" hidden></dl>
+      <p id="sample-summary"></p>
+    </div>
+  </div>
+  <div class="panel disclosures">
+    <details id="manual-controls"><summary>连接和高级选项</summary>
+      <div id="test-only" hidden><p id="test-scope">只测试 10 秒并自动恢复网络。结束后不会保持隔离。</p>
+        <button class="theme" id="session-test" data-action="acceptance" aria-describedby="test-scope">仅验收并恢复</button></div>
+      <p id="manual-scope">手动模式会持续隔离，直到你停止；可自行选择验收时间。停止前请保存并退出 Claude。</p>
+      <div class="actions" id="manual-steps"><button class="theme" id="session-start" data-action="start" aria-describedby="manual-scope">启动桌面隔离</button><button class="theme" id="session-verify" data-action="verify" aria-describedby="manual-scope">10 秒模拟断线验收</button><button class="theme" id="session-stop" data-action="stop" aria-describedby="manual-scope">停止与恢复</button></div>
+      <div class="actions"><button class="theme" id="node-setup" data-action="setup">自动读取或导入节点</button><button class="theme" data-action="vpn_check" id="vpn-check">预检当前 VPN</button></div>
+    <details id="access-modes" aria-label="接入方式">
+      <summary id="net-title">接入方式 · 自动识别中</summary>
+      <div class="grid metrics">
+        <article class="panel"><h3>本次选择</h3><dl class="kv" id="net-recommend"></dl></article>
+        <article class="panel"><h3>本机连接</h3><div id="net-modes"></div></article>
+      </div>
+      <p id="net-note">未通过实机验收的应用代理不会启动。</p>
+      <button type="button" class="theme" id="net-scan">重新识别网络</button>
+      <details><summary>手动核对本机接口或端口</summary>
+        <form class="form" id="net-manual" autocomplete="off">
+          <label>类型 <select id="net-mode"><option value="interface">接口</option><option value="http">本机 HTTP</option><option value="socks5">本机 SOCKS5</option></select></label>
+          <label><span id="net-label">接口名称</span> <input type="text" id="net-input" maxlength="80" required></label>
+          <button type="submit" class="theme" id="net-test">只读核对</button>
+        </form>
+        <p>仅核对活动隧道或本机回环端口。不保存，不接收账号、密码或订阅链接。</p>
+      </details>
+      <p role="status" aria-live="polite" id="net-response"></p>
+    </details>
 <details id="quick-repair"><summary>配置详情与备份</summary>
   <div><p id="quick-repair-description"></p><dl class="kv" id="repair-preview"></dl>
     <details id="plan-detail"><summary>配置差异与 SHA-256</summary><div id="plan-files"></div></details>
@@ -3962,18 +4742,15 @@ button:disabled {cursor:not-allowed;opacity:.6}
     <p id="repair-feedback" role="status" aria-live="polite" aria-atomic="true" hidden></p>
   </div>
 </details>
-    <details id="manual-controls"><summary>手动隔离与连接设置</summary>
-      <p id="manual-scope">手动模式会持续隔离，直到你停止；可自行选择验收时间。停止前请保存并退出 Claude。</p>
-      <div class="actions"><button class="theme" id="session-start" data-action="start" aria-describedby="manual-scope">启动桌面隔离</button><button class="theme" id="session-verify" data-action="verify" aria-describedby="manual-scope">10 秒断线验收</button><button class="theme" id="session-stop" data-action="stop" aria-describedby="manual-scope">停止与恢复</button></div>
-      <div class="actions"><button class="theme" id="node-setup" data-action="setup">自动读取或导入节点</button><button class="theme" data-action="vpn_check" id="vpn-check">预检当前 VPN</button></div>
     </details>
-    <details id="bridge-detail" hidden><summary>同一 VPN 代理的三次启动对照</summary><dl class="kv" id="bridge-arms"></dl><div class="table-wrap"><table><thead><tr><th>对照</th><th>采样端</th><th>阶段</th><th>观测结果</th><th>耗时</th></tr></thead><tbody id="bridge-stages"></tbody></table></div></details>
     <details id="receipt-detail"><summary id="receipt-caption">桌面运行报告</summary><dl class="kv" id="session-detail"></dl><dl class="kv" id="receipt-facts"></dl>
       <div class="table-wrap"><table><thead><tr><th>采样位置</th><th>窗口样本 / 总抓取</th><th>丢包</th><th>未知归属</th><th>泄露 / 明文 DNS</th></tr></thead><tbody id="stream-rows"></tbody></table></div>
+    <details id="bridge-detail" hidden><summary>同一 VPN 代理的三次启动对照</summary><dl class="kv" id="bridge-arms"></dl><div class="table-wrap"><table><thead><tr><th>对照</th><th>采样端</th><th>阶段</th><th>观测结果</th><th>耗时</th></tr></thead><tbody id="bridge-stages"></tbody></table></div></details>
       <div class="table-wrap" id="capture-teardown" hidden><table><caption>采集进程收尾</caption><thead><tr><th>采样位置</th><th>退出情况</th><th>输出读完</th><th>统计状态</th><th>窗口前 / 后</th></tr></thead><tbody id="teardown-rows"></tbody></table></div>
     </details>
   </div>
 </section>
+<details id="more-evidence" data-workspace="overview ip claude"><summary>网络体检和保护详情</summary>
 <section class="card" id="full-detection" data-workspace="overview ip" aria-label="一键全量检测">
   <div class="detection-toolbar">
     <button class="button" id="detect-all" data-action="check">仅检测出口（不启隔离）</button>
@@ -3981,11 +4758,19 @@ button:disabled {cursor:not-allowed;opacity:.6}
     <a href="#ip">查看网络明细</a>
     <a href="#claude">配置与手动隔离</a>
   </div>
-  <div id="job-feedback">
-  <p class="notice" id="panel-feedback" role="alert" hidden></p>
-  <form id="panel-prompt" hidden><label for="panel-answer" id="prompt-message"></label><input id="panel-answer" type="text" autocomplete="off" spellcheck="false" aria-describedby="prompt-hint"><button type="submit" class="button" id="prompt-send">提交选择</button><small id="prompt-hint">请按操作提示选择。管理员密码只在操作系统的认证窗口输入。</small></form>
-  <details id="detection-details" hidden><summary>查看本轮操作进度</summary><ol class="detection-progress" id="panel-stages"></ol></details>
+
+</section>
+<section id="protection-status" data-workspace="overview claude" aria-label="保护状态">
+  <div class="section-head"><h2>保护状态</h2><p>六个维度分别判定。历史验收结论只说明过去某一窗口，不会提升当前实时保护等级。</p></div>
+  <div class="grid panels">
+    <article class="card panel"><h3>配置检查</h3><dl class="kv" id="ps-config"></dl></article>
+    <article class="card panel"><h3>当前会话与核心</h3><dl class="kv" id="ps-runtime"></dl></article>
+    <article class="card panel"><h3>Claude 应用网络路径</h3><dl class="kv" id="ps-application"></dl></article>
+    <article class="card panel"><h3>最近模拟断线验收</h3><dl class="kv" id="ps-acceptance"></dl></article>
+    <article class="card panel"><h3>真实故障保护</h3><dl class="kv" id="ps-failure"></dl></article>
+    <article class="card panel"><h3>网络恢复记录</h3><dl class="kv" id="ps-recovery"></dl></article>
   </div>
+  <p class="notice" id="ps-overall" role="status"></p>
 </section>
 <div id="overview" class="grid metrics" data-workspace="overview" aria-label="出口概览"></div>
 <section class="overview-details" data-workspace="overview" aria-label="本轮实测明细">
@@ -4002,6 +4787,7 @@ button:disabled {cursor:not-allowed;opacity:.6}
     <article class="card panel"><h3>最近出口采样</h3><dl class="kv" id="overview-history"></dl></article>
   </div>
 </section>
+</details>
 <section class="card ip-summary" data-workspace="ip" aria-label="公网 IP 摘要">
   <div class="route-value" id="ip-headline"></div>
   <div class="ip-quality-grid" aria-label="IP 质量、纯净度与原生性">
@@ -4066,7 +4852,7 @@ button:disabled {cursor:not-allowed;opacity:.6}
  <p class="history-status" id="history-status" aria-live="polite"></p><div id="history-details" class="table-wrap"><table><thead><tr><th>采样时间</th><th>类型</th><th>记录状态</th><th>报告</th></tr></thead><tbody id="history-rows"></tbody></table></div></div>
 </section>
 <section data-workspace="settings"><div class="grid split"><article class="card panel"><h3>运行依赖</h3><dl class="kv" id="deps"></dl></article><article class="card panel"><h3>报告设置</h3><p>本机报告和配置备份保存在项目目录。导出完整报告会包含实际公网地址；分享摘要仅带版本、时间和判定。</p><dl class="kv" id="settings-facts"></dl></article></div></section>
-<footer id="footer">体检显示本机探针所见的出口。Claude 的实际断线行为按桌面验收收据核对。</footer>
+<footer id="footer" data-workspace="ip">体检显示本机探针所见的出口。Claude 的实际断线行为按桌面验收收据核对。</footer>
 </main></div>
 <script>
 "use strict";
@@ -4114,13 +4900,13 @@ const localDate=value=>{
   return Number.isNaN(d.valueOf()) ? String(value) : d.toLocaleString("zh-CN",{hour12:false});
 };
 const numeric=value=>typeof value==="number" && Number.isFinite(value);
-const actionNames={check:"仅检测出口",preview:"配置预览",apply:"配置优化",rollback:"配置回滚",setup:"节点设置",vpn_check:"VPN 预检",acceptance:"一键检测并优化",start:"启动隔离",verify:"10 秒断线验收",stop:"停止与恢复"};
+const actionNames={check:"仅检测出口",preview:"配置预览",apply:"配置优化",rollback:"配置回滚",setup:"节点设置",vpn_check:"VPN 预检",protect:"一键启动保护",acceptance:"仅验收并恢复",start:"启动隔离",verify:"10 秒模拟断线验收",stop:"停止与恢复"};
 const results={pass:"PASS",fail:"FAIL",incomplete:"未完成",unobserved:"未观测到",not_run:"未运行",idle:"就绪",running:"执行中",done:"已结束",error:"失败",ready:"就绪"};
 const status=value=>results[value]||display(value);
-const notes={native_dns_unconfirmed:"原生 DNS 路径证据不足",dns53_unconfirmed:"独立 UDP 53 劫持证据不足",verify_unconfirmed:"断线验收证据不足",restore_unconfirmed:"恢复状态证据不足",source_error:"采样程序出错",answer:"收到新应答",no_record:"收到新应答，未返回地址",cached_answer:"命中缓存",cached_no_record:"命中否定缓存",no_callback:"未收到回调",reply:"收到匹配应答",timeout:"超时",route_mismatch:"接口不符",invalid_reply:"应答不匹配",pending:"等待结果",vpn_outer:"VPN 外层物理口",vpn_inner:"原 VPN 隧道",other_physical:"其余物理口",physical:"物理网卡"};
+const notes={native_dns_unconfirmed:"原生 DNS 路径证据不足",dns53_unconfirmed:"独立 UDP 53 劫持证据不足",verify_unconfirmed:"模拟断线验收证据不足",restore_unconfirmed:"恢复状态证据不足",source_error:"采样程序出错",answer:"收到新应答",no_record:"收到新应答，未返回地址",cached_answer:"命中缓存",cached_no_record:"命中否定缓存",no_callback:"未收到回调",reply:"收到匹配应答",timeout:"超时",route_mismatch:"接口不符",invalid_reply:"应答不匹配",pending:"等待结果",vpn_outer:"VPN 外层物理口",vpn_inner:"原 VPN 隧道",other_physical:"其余物理口",physical:"物理网卡"};
 const fact=value=>notes[value]||display(value);
 const pages={
-  overview:["运行总览","自动检查本机配置，一键完成公网/DNS 体检、桌面隔离验收与恢复。"],
+  overview:["运行总览","自动识别本机连接，检查 Claude 的断线保护。"],
   ip:["网络与检测","集中查看公网 IP、claude.ai 目标、DNS 路径、本机环境、检测覆盖与窗口趋势。"],
   claude:["配置与隔离","管理 Claude 配置备份/回滚、手动桌面隔离，以及代理节点与 VPN 连接。"],
   history:["历史报告","查看或导出本机保存的历次检测与桌面验收。"],
@@ -4346,8 +5132,10 @@ function desktopRun(state) {
   if (run.first || comparison?.status==="fail") run.verdict="启动未通过 · 建立项目 TUN 前";
   else if (a.phase==="worker_not_started") run.verdict="启动未通过 · 管理员进程未启动";
   else if (beforeReady) run.verdict="启动未通过 · 就绪前退出";
-  else if (verify.status==="fail") run.verdict="10 秒断线验收未通过";
+  else if (verify.status==="fail") run.verdict="10 秒模拟断线验收未通过";
   else if (stop.status==="fail") run.verdict="停止恢复未通过";
+  else if (a.protection?.phase==="blocked") run.verdict="使用期间连接异常，保护已结束";
+  else if (a.protection && !a.protection.started_utc) run.verdict="未能进入日常保护";
   else if (previousFail) run.verdict="本轮验收曾失败，复测通过";
   else if (previousStopFail) run.verdict="本轮停止恢复曾失败，随后恢复通过";
   else if (a.phase==="exited_after_ready" && a.ready_at_utc && verify.status==="pass" && stop.status==="pass"
@@ -4355,17 +5143,18 @@ function desktopRun(state) {
            && (a.workflow!=="one_click" || ["closed_owned","owned_wait"].includes(a.test_application)))
     run.verdict="PASS · 启动、10 秒验收和停止恢复均通过";
   else run.verdict="整轮未确认通过";
+  if (!current) run.verdict="历史 · "+run.verdict;
   return run;
 }
 function workflowConnection(plan, platform, preflight) {
   const c=plan?.connection;
   if (!c) return "";
   if (platform==="Darwin" && c.state==="tunnel_sampled" && c.proxy_candidates===0) {
-    const stamp=preflight?.status==="pass" && preflight.at_utc ? "上次 VPN 预检通过 · "+localDate(preflight.at_utc)+"。":"已检测到活动隧道（尚未完成本轮布局预检）。";
-    return stamp+"可用已有 VPN 验收，无需填写节点；启动时将先执行布局预检与复核。";
+    const stamp=preflight?.status==="pass" && preflight.at_utc ? "上次 VPN 预检通过 · "+localDate(preflight.at_utc)+"。":"已识别本机 VPN，启动前会核验连接。";
+    return stamp+"无需填写节点。";
   }
   if (platform==="Windows" && c.state==="preflight_ready" && c.proxy_candidates===0) {
-    return "已检测到可复用的 Windows 全隧道 VPN。无需填写节点；启动桌面隔离时将先验证出口并接管。";
+    return "已识别 Windows VPN，启动前会核验连接。无需填写节点。";
   }
   if (c.proxy_candidates>0) return "已发现 "+c.proxy_candidates+" 个代理候选，启动时将验证所选连接。";
   return c.message||"尚未确认网络路径。";
@@ -4375,12 +5164,12 @@ function workflowResults(data) {
   const job=data.job||{};
   const progress=data.acceptance_progress;
   const live=progress?.kind==="macos_desktop_progress" && progress.version===data.version && progress.workflow==="one_click";
-  if (!current && !live && job.action!=="acceptance") return [];
+  if (!current && !live && !["acceptance","protect"].includes(job.action)) return [];
   const report=current?data.assessment:live?progress:{};
   const inFlight=live && job.status==="running";
   const checks=report.checks||{};
   const reasons={native_dns_unconfirmed:"系统 DNS 路径未确认",dns53_unconfirmed:"UDP 53 劫持未确认",
-    verify_unconfirmed:"断线验收未确认通过",
+    verify_unconfirmed:"模拟断线验收未确认通过",
     app_launch_expired:"测试启动信号超时",app_already_open:"已有 Claude 会话",app_launch_unconfirmed:"未确认本轮测试进程",
     claude_sample_missing:"缺少 Claude 拒绝样本",restore_unconfirmed:"未确认网络恢复到启动前状态",
     claude_leak:"检测到 Claude 直连",clear_dns:"检测到明文 DNS",capture_incomplete:"抓包证据不足"};
@@ -4394,7 +5183,8 @@ function workflowResults(data) {
   if (["app_launch_expired","app_already_open"].includes(report.app_launch) &&
       !verify.includes(reasons[report.app_launch])) verify+=" · "+reasons[report.app_launch];
   const stopPending=inFlight && report.waiting_for_exit?"等待 Claude 退出后自动恢复":
-    inFlight && checks.stop?.status==="incomplete"?"正在核对恢复":inFlight?"尚未开始恢复":
+    inFlight && (checks.stop?.status==="incomplete" || job.stopping)?"正在核对恢复":
+    inFlight && data.session?.protection?"停止后核对":inFlight?"尚未开始恢复":
     live?"恢复未确认 · 仅有阶段记录":pending;
   return [["本轮防泄漏",verify],["本轮网络恢复",result(checks.stop,stopPending)]];
 }
@@ -4432,14 +5222,15 @@ function renderState() {
   $("overview").replaceChildren();
   for (const [family,v] of families) metric("公网 "+family,v.value,v.note,v.ok?"good":"",!v.ok||family==="IPv6");
   metric("Claude 目标探针出口与地区",target.value,target.note,target.ok?"good":"",true);
-  metric("Claude 断线验收",condition,receiptLabel,verify.status==="fail"?"warn":verify.status==="pass"?"good":"",true);
+  const livePass=state.assessment_scope==="current" && verify.status==="pass";
+  metric("最近模拟断线验收",condition,receiptLabel,verify.status==="fail"?"warn":livePass?"good":"",true);
   metric("网络归属",p.asn||p.org,p.org||"等待 IP 画像",p.asn?"good":"",true);
   metric("Claude 网卡连接",interfaceRows.length?interfaceRows.map(row=>row[0]).join(" · "):"—",device.status||"等待本机接口快照","",true);
   kv("overview-routes",[ipRows[0],["IP 风险",risk.label],["判定依据",risk.reasons]]);
-  kv("overview-endpoints",[["体检进程访问 claude.ai",target.value],["原生 DNS 路径",nativeText],["断线验收",condition]]);
+  kv("overview-endpoints",[["体检进程访问 claude.ai",target.value],["原生 DNS 路径",nativeText],["最近模拟断线验收",condition]]);
   kv("overview-environment",[...connectionRows,runtimeRows[0],runtimeRows[2],localRows[0],...preflightRows,["浏览器独立采样","当前后端未采集"]]);
   kv("overview-geo",ownerRows);
-  kv("overview-quality",[["IP 风险",risk.label],["近期断线验收",condition],["停止恢复",progress?run.verdict:status(stop.status)]]);
+  kv("overview-quality",[["IP 风险",risk.label],["最近模拟断线验收",condition],["停止恢复",progress?run.verdict:status(stop.status)]]);
   kv("overview-history",[ipRows[2],ipRows[3],["已保存报告",history.length]]);
   write("ip-headline",p.ip||"尚无公网出口样本");
   write("ip-purity-value",risk.label); write("ip-purity-caption",risk.reasons||"等待本机风险判定");
@@ -4456,13 +5247,39 @@ function renderState() {
   const otherControl=(dedicatedControl("verify")||dedicatedControl("stop"))&&!session.owns;
   const mac=/Darwin|macOS/i.test(state.platform||"");
   const planReady=!!plan?.id && Array.isArray(plan.files);
-  const needsRepair=!!(planReady && plan.files.length && !session.active && !otherControl);
-  const manual=$("manual-controls");
-  $("acceptance-actions").hidden=!mac || otherControl || dedicatedControl("verify") || dedicatedControl("stop");
-  if ((!mac && manual.dataset.platform!==state.platform) || dedicatedControl("verify") || dedicatedControl("stop")) manual.open=true;
-  if (session.owns && session.active && state.job?.action==="acceptance" && state.job.status==="error") manual.open=true;
-  manual.dataset.platform=state.platform||"";
   const job=state.job||{};
+  const protecting=job.action==="protect" && job.status==="running";
+  const testing=job.action==="acceptance" && job.status==="running";
+  const needsRepair=!!(planReady && plan.files.length && !session.active && !otherControl && !protecting && !testing);
+  const use=protecting && session.active && session.owns && session.protection;
+  $("acceptance-actions").hidden=!mac || (!use && ((session.active && !protecting && !testing) ||
+    otherControl || dedicatedControl("verify") || dedicatedControl("stop")));
+  $("test-only").hidden=!mac || !!session.active || protecting || testing || otherControl;
+  $("session-acceptance").hidden=!!use;
+  const us=plan?.us_settings, toggle=$("us-enabled");
+  $("us-choice").hidden=!mac || !us || !!session.active || protecting || testing || otherControl || $("acceptance-actions").hidden;
+  if (toggle.dataset.plan!==plan?.id) {
+    toggle.checked=false;
+    toggle.dataset.plan=plan?.id||"";
+  }
+  toggle.disabled=!us?.id || job.status==="running";
+  if (us) write("us-help",us.error || ("洛杉矶时区 · 美国地区 · "+us.layout+" 英文输入法。"+
+    (us.changes?.length?"将切换"+us.changes.map(k=>({zone:"时区",region:"地区",keyboard:"输入法"})[k]).join("、")+"，影响整台 Mac，结束时恢复。":"当前设置已匹配，无需修改。")));
+  const regional=(progress||state.assessment)?.us_settings;
+  const parts=regional?["zone","region","keyboard"].map(k=>regional[k]):[];
+  const restored=parts.length && parts.every(v=>["unchanged","restored"].includes(v));
+  const applied=parts.length && parts.every(v=>["unchanged","applied"].includes(v));
+  const notice=$("us-status");
+  notice.textContent=!mac || !parts.length || state.assessment_scope==="history" ? "" :
+    protecting && regional.on_open==="review"?"美国环境 · 打开 Claude 后设置有变化或读取失败，请检查系统设置。":
+    protecting && regional.on_open==="verified" && applied?"美国环境 · Claude 打开时已核对时区、地区和输入法":
+    restored?"美国环境 · 已恢复或无需修改":
+    protecting?"正在核对本机环境…":"美国环境恢复待核对，请检查系统时区、地区和输入法。";
+  notice.dataset.warning=(!restored && !protecting || protecting && regional?.on_open==="review")?"yes":"no";
+  $("protected-stop").hidden=!use;
+  $("manual-controls").hidden=!!use;
+  $("workflow-config").parentElement.hidden=!!use;
+  $("protected-stop").textContent=use?.phase==="stopping"?"正在恢复…":"停止保护";
   const feedbackHost=$("desktop-panel").hidden ? ($("full-detection").hidden ? null : $("full-detection")) : $("session-progress");
   if (feedbackHost) {
     if ($("job-feedback").parentElement!==feedbackHost) feedbackHost.append($("job-feedback"));
@@ -4472,61 +5289,92 @@ function renderState() {
   }
   const configSummary=!planReady ? (job.action==="preview" && job.status==="error" ? "配置检查未完成。" : "正在自动检查本机配置…") :
     !plan.scanned?.length ? "未发现受支持的 Claude 配置文件，无需修改。" :
-    plan.files.length ? "有 "+plan.files.length+" 个文件列入修复方案，可核对下方差异。" : "已检查本机 Claude 配置，无需修改。";
+    plan.files.length ? "有 "+plan.files.length+" 个文件列入修复方案，可核对下方差异。" : "配置已检查，无需修改。";
   write("workflow-config",configSummary);
-  const connectionText=workflowConnection(plan,state.platform,state.vpn_preflight);
+  const net=state.network||{};
+  const connectionText=net.blocked_reason || (net.selected?.confirmed ?
+    "已指定当前隧道。启动时重新核对，连接变化即取消，不使用已保存的节点。" :
+    workflowConnection(plan,state.platform,state.vpn_preflight));
   $("workflow-connection").hidden=!connectionText;
   if (connectionText) write("workflow-connection",connectionText);
-  kv("workflow-results",workflowResults(state));
+  renderOverview(state);
   $("session-plan").hidden=!needsRepair;
   showEdits($("session-plan-files"),needsRepair?plan.files:[]);
   write("session-start",needsRepair?"按此方案优化并启动隔离":"启动桌面隔离");
+  // Windows still needs separate confirmations. Promote the next real action
+  // instead of creating another set of buttons or simulating a one-click run.
+  if (windows && $("manual-steps").parentElement!==$("acceptance-actions").parentElement) {
+    $("acceptance-actions").after($("manual-steps"));
+    $("manual-scope").hidden=true;
+  }
+  const preferStop=dedicatedControl("stop") || (job.action==="verify" && job.status==="done");
   $("session-start").className=windows?"button":"theme";
-  write("session-acceptance",needsRepair?"一键检测并修复优化":"一键检测并优化");
+  $("session-verify").className=windows && !preferStop?"button":"theme";
+  $("session-stop").className=windows && preferStop?"button":"theme";
+  $("session-start").hidden=!!session.active || dedicatedControl("verify") || dedicatedControl("stop");
+  $("session-verify").hidden=!session.active && !dedicatedControl("verify");
+  $("session-stop").hidden=!session.active && !dedicatedControl("stop");
+  write("session-acceptance",protecting?"正在启动保护…":testing?"正在验收…":
+    needsRepair?"修复并启动保护":"一键启动保护");
+  write("session-test",needsRepair?"按上方方案修复、验收并恢复":"仅验收并恢复");
   const planDescription=needsRepair?" session-plan-scope session-plan-files":"";
-  $("session-start").setAttribute("aria-describedby","manual-scope"+planDescription);
+  $("session-test").setAttribute("aria-describedby","test-scope"+planDescription);
+  $("session-start").setAttribute("aria-describedby",(windows?"session-scope":"manual-scope")+planDescription);
   $("session-acceptance").setAttribute("aria-describedby","session-scope"+planDescription);
-  const stepIntro=needsRepair?"配置体检与备份修复":"确认配置无需改动";
   write("session-scope",otherControl?(mac?"此窗口未持有原会话的控制权限。重新打开入口 3 可连接仍在运行的原工作台后台。若原后台已退出且隔离仍在运行，请先按 ⌘Q 退出 Claude，再按 README 的独立恢复说明操作。":"此窗口会核实已有隔离实例的身份。验收会拒绝 Claude 请求 10 秒；停止会撤销该实例并核对默认路由与 DNS。"):
-    (mac?"点击一次即可自动完成："+stepIntro+"、公网/DNS 与 VPN 体检、macOS 弹窗一次授权隔离并启动 Claude、10 秒断线防泄漏验证，随后自动退出本轮 Claude 并恢复原网络。请保持原 VPN 在线。":
-    windows?(connection?.can_preflight && connection?.proxy_candidates===0?"已检测到可复用的 Windows 活动 VPN。请在下方手动启动隔离、执行 10 秒断线验收并恢复原网络。":"Windows 桌面隔离支持复用全隧道 VPN 或验证代理连接，请在下方手动启动、验收与恢复。"):"本机可使用环境体检。桌面隔离支持 macOS 和 Windows。"));
-  let hint=otherControl?(mac?"请使用启动本轮隔离的工作台。":"验收前先在 Claude 加载在线内容，停止前请完全退出 Claude。"):session.active?(windows?"上次启动已通过隔离进程认证，可点「10 秒断线验收」核对实际保护。":"手动隔离已就绪，可在下方继续验收或恢复。"):mac?"Claude 已打开时，请先保存工作并退出；验收期间请保持测试窗口空闲。":"保存工作并从系统托盘完全退出 Claude，然后点「启动桌面隔离」并按 UAC 提示授权。工作台会重新打开 Claude。";
+    (mac?testing?"仅验收模式。模拟断线 10 秒后退出测试用 Claude，自动恢复网络。":
+    "保持 VPN 在线，按系统提示授权一次。通过 10 秒断线测试后，Claude 会重新打开并保持隔离。":
+    windows?"保持 VPN 在线。启动后会重新打开 Claude，隔离会一直持续到你点击「停止与恢复」。":"本机可使用环境体检。桌面隔离支持 macOS 和 Windows。"));
+  let hint=otherControl?(mac?"请使用启动本轮隔离的工作台。":"验收前先在 Claude 加载在线内容，停止前请完全退出 Claude。"):session.active?(windows?"上次启动已通过隔离进程认证，可点「10 秒模拟断线验收」核对实际保护。":"手动隔离已就绪，可在下方继续验收或恢复。"):mac?"如果 Claude 已打开，先保存工作，再按 ⌘Q 退出。":"先保存工作并从系统托盘退出 Claude，再启动隔离并按系统提示授权。";
   if (!mac && !windows) hint="";
-  if (windows && connection?.proxy_candidates===0 && !connection?.can_preflight && !session.active && !otherControl) hint=connection?.state==="full_unverified"?(connection?.message || "已检测到第三方全隧道 VPN，但严格接管条件尚未满足。请先退出 Claude，核对网络与连接设置，或展开导入代理节点。"):"本轮没有可供 Windows 隔离验证的代理。可以展开「手动隔离与连接设置」检测或导入连接。";
-  if (windows && connection?.proxy_candidates===0 && connection?.can_preflight && !session.active && !otherControl) hint="已识别可复用的活动 VPN。请保存并从系统托盘完全退出 Claude，再点「启动桌面隔离」并按 UAC 提示授权。";
+  if (windows && connection?.proxy_candidates===0 && !connection?.can_preflight && !session.active && !otherControl) hint=connection?.state==="full_unverified"?(connection?.message || "已检测到第三方全隧道 VPN，但严格接管条件尚未满足。请先退出 Claude，核对网络与连接设置，或展开导入代理节点。"):"本轮没有可供 Windows 隔离验证的代理。可以展开「连接和高级选项」检测或导入连接。";
   if (!planReady && !otherControl && !session.active) hint=job.status==="error"?"请在下方「配置详情与备份」重新读取配置。":"";
   if (planReady && (mac||windows) && !deps.sing_box && !session.active) hint="桌面隔离需要 sing-box。"+(deps.install||"请先安装后重新打开工作台。");
   if (job.action!=="preview" && job.status==="running") {
     if (job.prompt?.message) hint=job.prompt.message;
-    else if (job.action==="acceptance") {
+    else if (testing || protecting) {
       const rawLines=job.text||[];
       const authPending=rawLines.some(t=>/系统弹窗|授权|管理员/.test(t));
-      hint=progress?.waiting_for_exit?"阶段 4/4：正在等待测试用 Claude 退出并自动恢复原网络（若需手动中止可展开下方「手动隔离与连接设置」点「停止与恢复」）…":
-        progress?.window_closed?"阶段 3/4：10 秒断线采样已结束，正在核对 DNS 加密路径与抓包防泄漏证据…":
-        session.active?"阶段 2/4：隔离已就绪，正在启动测试用 Claude 并进行 10 秒断线防泄漏检测…":
-        authPending?"阶段 1/4：请在 macOS 系统弹窗中完成一次管理员授权…":
-        rawLines.slice(-1)[0] || "阶段 1/4：正在执行配置体检、公网出口/DNS 检测与 VPN 预检…";
+      hint=progress?.waiting_for_exit?"4/4　正在等待测试用 Claude 退出，随后自动恢复网络。":
+        progress?.checks?.stop?.status==="incomplete"?"4/4　正在核对网络恢复，暂时无需操作。":
+        protecting && progress?.checks?.verify?.status==="pass"?"4/4　验收通过，正在正常模式下重新打开 Claude。":
+        progress?.window_closed?"3/4　10 秒采样结束，正在核对防泄漏结果。":
+        session.active?"2/4　正在用 Claude 模拟断线 10 秒，请保持窗口空闲。":
+        authPending?"1/4　如有 Mac 系统弹窗，请授权。已授权请等待隔离就绪。":
+        rawLines.slice(-1)[0] || "1/4　正在检查配置和网络。";
     } else {
       hint=job.text?.slice(-1)[0] || (actionNames[job.action]||"任务")+"中…";
     }
   }
   if (job.status==="error" && job.last_error) hint=job.last_error;
-  if (["acceptance","start","verify","stop"].includes(job.action)) {
+  if (["acceptance","protect","start","verify","stop"].includes(job.action)) {
     if (job.status==="error") hint=job.last_error||"此操作未完成，请查看工作台记录。";
     else if (job.action==="verify" && job.status==="done") hint=(job.text||[]).filter(line=>/^(?:PASS|FAIL)\b/.test(line)).pop() || "验收窗口已结束。";
     if (job.action==="verify" && job.status==="done" && session.active) hint+=(mac?" 请按 ⌘Q 完全退出 Claude":" 请完全退出 Claude")+"，再点「停止与恢复」。";
     if (job.action==="stop" && job.status==="done") hint=job.text?.slice(-1)[0] || "停止任务已结束，请查看本次桌面收据。";
-    if (job.action==="acceptance" && job.status==="done") hint=run.verdict;
+    if (job.action==="acceptance" && job.status==="done") hint="本轮测试已经结束。"+run.verdict;
+    if (job.action==="protect" && job.status==="done") hint="本轮保护已结束。"+run.verdict;
   }
-  if ($("session-hint").textContent!==hint) write("session-hint",hint);
+  if (!session.active && job.status!=="running" && net.blocked_reason) hint="请在下方「接入方式」重新选择或取消指定。";
+  if (use) {
+    write("session-scope","保存工作后点「停止保护」，工作台会请求退出本轮 Claude 并恢复网络。也可以直接按 ⌘Q 退出 Claude。");
+    hint=job.stop_error || ({ready:"Claude 已打开，可以开始使用。正在等待本轮双向流量。",
+      connected:"已观测到 Claude 通过隔离通道收发数据。",blocked:"连接核对失败，请暂停使用并停止保护。",
+      unconfirmed:"当前状态暂时无法确认，请暂停使用。",stopping:"正在退出 Claude 并核对网络恢复。如有保存提示，请先保存。"
+    })[use.phase] || "正在核对本轮状态。";
+  }
+  if ($("session-hint").textContent!==hint) $("session-hint").textContent=hint;
   kv("session-detail",[["本工作台隔离会话",otherControl?(mac?"此窗口未持有会话":"此窗口尚未确认会话，系统会核实"):session.active?(windows?"已收到本轮 Windows TUN 启动确认":session.owns?"已启动，本页可管理":"已检测到其他会话"):"本窗口未持有活动会话"],
     ...connectionRows,...preflightRows,
-    ["报告范围",receiptLabel],...(state.assessment?[["整轮结果",run.verdict],...(run.first?[["首次对照失败",run.first]]:[]),["10 秒断线验收",condition],["停止恢复",status(stop.status)]]:[])]);
+    ...(a.us_settings ? [["打开 Claude 时的美国环境",a.us_settings.on_open==="verified"?"读回一致":"未确认"]] : []),
+    ...(a.protection?.checks ? [["持续核对次数（报告快照）",a.protection.checks],["最近一次核对",localDate(a.protection.last_check_utc)],
+      ["最长核对间隔（秒）",a.protection.max_interval_seconds]]:[]),
+    ["报告范围",receiptLabel],...(state.assessment?[["整轮结果",run.verdict],...(run.first?[["首次对照失败",run.first]]:[]),["模拟断线验收",condition],["停止恢复",status(stop.status)]]:[])]);
   $("bridge-detail").hidden=!run.arms.length;
   kv("bridge-arms",run.arms);
   cells("bridge-stages",run.layers,5,"报告尚无可归属的分阶段样本");
   $("receipt-detail").hidden=!state.assessment;
-  write("receipt-caption",run.label+" · DNS 与物理网卡样本");
+  write("receipt-caption",run.label+" · 查看验收详情");
   const ownedApp={closed_owned:"已确认本次进程，并已正常退出",owned_wait:"已确认本次进程，等待正常退出",unconfirmed:"未确认本次应用进程",unobserved:"无执行记录"};
   kv("receipt-facts",[["报告版本",receiptVersion],...(a.workflow==="one_click"?[["测试用 Claude",ownedApp[a.test_application]||"未确认"]]:[]),["开始",localDate(a.started_utc)],["就绪",localDate(a.ready_at_utc)],...pathRows,["失败原因",run.first||receiptCauses[a.failure_cause]||(a.failure_cause?fact(a.failure_cause):"报告未列出")],["结束",localDate(a.ended_utc)],["停止恢复",status(stop.status)]]);
   cells("stream-rows",streamRows,5,"尚无可用的物理网卡采样");
@@ -4553,6 +5401,7 @@ function renderState() {
     const p=elem("p"),link=elem("a",txt);link.href="#page="+readRoute(href);p.append(document.createTextNode(display(v)+" · "),link);resolution.append(p);
   });
   cells("optimization-assessment-rows",[["配置冲突","受支持的 Claude 配置",plan?plan.files.length+" 个文件有差异":"尚未预览"],["原始字节备份","最近配置事务",plan ? plan.rollback?"可回滚":"没有可回滚事务":"尚未预览"],["桌面隔离与恢复","实际 Claude 请求与系统快照",condition]],3);
+  renderProtection(); renderNetwork();
   renderHistory(); renderCoverage(); renderChart(); renderJob(); renderPreview();
   syncButtons();
   placeRouteFocus();
@@ -4597,11 +5446,58 @@ function renderPreview() {
   if (node.textContent!==message) node.textContent=message;
   write("repair-now",running?"正在读取…":"重新读取配置");
 }
+function renderProtection() {
+  const p=state.protection_status;
+  if (!p) return;
+  const words={not_checked:"未检查",passed:"已扫描，无待改字段",changes_pending:"存在待处理差异",none:"无",workbench:"本工作台持有",running:"运行中",unconfirmed:"未确认",unknown:"未知",unverified:"未验证",unobserved:"尚无记录",pass:"PASS",fail:"FAIL",history:"历史",current:"本轮",pending:"本轮进行中",unavailable:"本轮未取得",simulated_reject_window:"模拟拒绝窗口",start_receipt_only:"仅有启动收据",realtime_reach_evidence_missing:"缺少当前会话的实时路径证据"};
+  const cn=value=>words[value]||display(value);
+  const c=p.config_check||{}, r=p.runtime||{}, app=p.application||{},
+        acc=p.acceptance||{}, fp=p.failure_policy||{}, rec=p.recovery||{}, all=p.overall||{};
+  const unknown=value=>value===null||value===undefined?"未知":value;
+  kv("ps-config",[["检查状态",cn(c.status)],["检查时间",c.checked_at_utc?localDate(c.checked_at_utc):"尚无时间记录"],["已扫描文件",unknown(c.scanned_files)],["待修改文件",unknown(c.pending_files)]]);
+  kv("ps-runtime",[["会话归属",cn(r.ownership)],["监督进程",cn(r.supervisor)],["代理核心",cn(r.proxy_core)],["本地监听",cn(r.listener)],["原 VPN 接口",cn(r.vpn)]]);
+  kv("ps-application",[["应用路径证据",cn(app.status)],["覆盖范围",cn(app.coverage)],["证据来源",cn(app.evidence)],["说明","本版本未接入应用专属代理，未取得 Claude 流量的实时覆盖证据。"]]);
+  kv("ps-acceptance",[["范围",cn(acc.scope)],["方式",cn(acc.mode)],["结果",cn(acc.status)],["结束时间",acc.ended_at_utc?localDate(acc.ended_at_utc):"尚无时间记录"]]);
+  kv("ps-failure",[["真实故障保护",cn(fp.status)],["代理核心崩溃",cn(fp.core_crash)],["VPN 断线",cn(fp.vpn_disconnect)]]);
+  kv("ps-recovery",[["网络恢复",cn(rec.status)],["范围",cn(acc.scope)],["检查时间",rec.checked_at_utc?localDate(rec.checked_at_utc):"尚无时间记录"]]);
+  const historyPass=acc.status==="pass" && acc.scope==="history";
+  write("ps-overall","当前保护等级："+cn(all.level)+(all.reason?" · "+cn(all.reason):"")+
+    (historyPass?" · 历史上曾通过模拟断线验收，仅代表当时窗口，不代表当前实时保护成立":""));
+}
+function renderNetwork() {
+  const n=state.network||{}, rows=n.candidates||[], sel=n.selected||{}, rec=n.recommended||{};
+  const chosen=sel.confirmed&&rows.find(r=>r.kind===sel.kind);
+  const title=n.blocked_reason?"需要重新选择":chosen?chosen.label:n.error?"识别未完成":
+      n.status!=="scanned"?"正在识别":rec.kind==="tunnel"?"自动 · 发现活动隧道":
+      state.plan?.connection?.proxy_candidates>0?"自动 · 发现代理候选":"自动 · 查看本机连接";
+  write("net-title","接入方式 · "+title);
+  $("net-reset-inline").hidden=!(sel.confirmed||n.invalidated);
+  kv("net-recommend",[
+    ["当前方式",chosen?chosen.label:n.invalidated?"原选择已失效":"自动识别"],
+    ["识别结果",rec.summary||n.error||"等待本机数据"],
+    ["识别时间",n.scanned_at_utc?localDate(n.scanned_at_utc):null],
+    ["运行方式","兼容模式 · TUN"]
+  ]);
+  const box=$("net-modes");
+  box.replaceChildren(...rows.filter(r=>r.kind!=="unsupported").map(row=>{
+    const line=elem("div",row.label+" · "+(row.summary||"未确认"));
+    if (row.kind==="tunnel" && row.found && row.binding && !chosen) {
+      const pick=elem("button","仅使用这条隧道","theme");
+      pick.type="button";
+      pick.addEventListener("click",()=>action({action:"network_select",kind:row.kind,binding:row.binding,confirmed:true}));
+      line.append(pick);
+    }
+    return line;
+  }));
+  if (!box.childElementCount) box.append(elem("div",n.error||"正在识别本机连接…"));
+  write("net-note",n.blocked_reason||n.error||"自动模式优先验证已保存的节点和代理候选，没有候选时检查已有 VPN。应用专属代理未通过实机验收，不会启用。");
+  if (!busy && $("net-response").dataset.error!=="yes") $("net-response").textContent=n.manual_result||"";
+}
 function renderJob() {
   const j=state.job||{};
   const labels={idle:"工作台就绪",running:"执行中",done:"已结束",error:"失败"};
   write("detection-status",j.action?(actionNames[j.action]||j.action)+" · "+(labels[j.status]||display(j.status))+(j.status==="error"&&j.last_error?" · "+j.last_error:""):"仅做只读联网体检（不改配置、不启隔离），或点上方主按钮一键检测并优化。");
-  $("detection-details").hidden=!j.text?.length;
+  $("detection-details").hidden=!j.text?.length || (j.action==="preview" && j.status==="done");
   $("panel-stages").replaceChildren(...(j.text||[]).map(line=>elem("li",line)));
   const prompt=j.prompt||null, nextId=prompt?String(prompt.id):"";
   $("panel-prompt").hidden=!prompt;
@@ -4610,6 +5506,91 @@ function renderJob() {
     if (showingPrompt!==nextId) { $("panel-answer").value=""; $("panel-answer").focus(); }
   }
   showingPrompt=nextId;
+}
+// A previous receipt must never fill a pending, failed or unobserved run.
+function resultSummary(data) {
+  // Windows returns one command response at a time, not a combined Mac receipt.
+  if (data.platform==="Windows") {
+    const job=data.job||{};
+    const step=({verify:"防泄漏",stop:"网络恢复"})[job.action];
+    if (step) {
+      const message=job.text?.slice(-1)[0]||"";
+      const value=job.status==="running"?"核对中":job.status==="error"?"未通过":
+        job.status==="done" && /^PASS — /.test(message)?"PASS":"未确认";
+      return {title:"本次操作",source:"Windows · 分步验收",rows:[[step,value]],
+        note:step==="防泄漏"?"验收后请退出 Claude，点击「停止与恢复」。":"恢复结果只代表本次停止操作。"};
+    }
+    return {title:"操作步骤",source:"Windows · 分步验收",rows:[
+      ["1　启动隔离",data.session?.active?"已启动":"按系统提示授权"],
+      ["2　防泄漏","模拟断线 10 秒"],["3　网络恢复","退出 Claude 后停止隔离"]],note:""};
+  }
+  const rows=workflowResults(data);
+  const history=!rows.length && data.assessment_scope==="history" && data.assessment;
+  const current=data.assessment_scope==="current" && data.assessment?.version===data.version && data.assessment;
+  const receipt=history || current;
+  const previous=key=>{
+    const value=history.checks?.[key]?.status;
+    return value==="pass"?"通过 · PASS":value==="fail"?"未通过 · FAIL":"未确认";
+  };
+  const stamp=receipt && [receipt.version || "版本未记录",receipt.ended_utc?localDate(receipt.ended_utc):"未记录结束时间"].join(" · ");
+  const latest=receipt && last(receipt.checks?.verify?.attempts).sample;
+  const stats=[];
+  if (Number.isInteger(latest?.claude_rejects)) stats.push("拦截 "+latest.claude_rejects+" 次 Claude 请求");
+  const streams=latest?.streams;
+  if (Array.isArray(streams) && streams.length && streams.every(s=>s?.capture_ok===true &&
+      Number.isInteger(s.leaks) && s.leaks>=0 && s.unknown===0 && s.drops===0)) {
+    stats.push("观测到 "+streams.reduce((n,s)=>n+s.leaks,0)+" 次直连");
+  }
+  const unavailable=data.assessment_scope==="unavailable";
+  const pending=data.assessment_scope==="pending";
+  const title=history?"上次验收 · 历史记录":rows.length || pending || unavailable?"本轮验收":"检测结果";
+  const since=data.session?.protection && data.acceptance_progress?.protection?.started_utc;
+  const source=stamp || (since?"本轮启动 · "+localDate(since):unavailable?"未取得结束报告":pending?"正在核验本次操作":"尚未执行验收");
+  return {title,source,history:!!history,rows:rows.length?rows:history?
+    [["防泄漏",previous("verify")],["网络恢复",previous("stop")]]:
+    [["防泄漏",pending||unavailable?"未确认":"待检测"],["网络恢复",pending||unavailable?"未确认":"待检测"]],
+    note:stats.join("，") || (history?"历史记录仅代表当次采样。":!rows.length && !pending && !unavailable?
+    "检测结束后，这里会分别显示两项结果。":"")};
+}
+function renderOverview(data) {
+  const result=resultSummary(data), job=data.job||{}, active=data.session?.active;
+  write("app-version","OSS "+data.version);
+  write("platform-title",({Darwin:"macOS",Windows:"Windows"})[data.platform]||"本机工作台");
+  const running=job.status==="running" && ["protect","acceptance"].includes(job.action);
+  const phase=data.session?.protection?.phase;
+  const badge=({ready:"隔离在线",connected:"隔离在线",blocked:"连接异常",unconfirmed:"状态待核实",stopping:"恢复中"})[phase];
+  write("session-badge",badge || (running?"检测中":active?"隔离中":
+    data.assessment_scope==="current"?"本轮已结束":"未启动隔离"));
+  $("session-badge").dataset.live=["blocked","unconfirmed"].includes(phase)?"warning":active && !running || ["ready","connected"].includes(phase)?"yes":"no";
+  write("result-heading",result.title);
+  write("result-source",result.source);
+  $("previous-results").hidden=!result.history;
+  $("workflow-results").hidden=!!result.history;
+  const id=result.history?"previous-results":"workflow-results";
+  kv(id,result.rows);
+  if (!result.history) {
+    for (const cell of $(id).querySelectorAll("dd")) {
+      if (/^PASS\b/.test(cell.textContent)) {cell.dataset.tone="pass";cell.prepend("通过 · ");}
+      if (/^FAIL\b/.test(cell.textContent)) {cell.dataset.tone="fail";cell.prepend("未通过 · ");}
+    }
+  }
+  $("sample-summary").textContent=result.note;
+  const more=$("more-evidence"), advanced=$("manual-controls");
+  if (more.dataset.page!==currentPage) {
+    more.dataset.page=currentPage;
+    more.open=currentPage!=="overview";
+    more.querySelector("summary").hidden=more.open;
+  }
+  const manual=data.platform!=="Windows" && (dedicatedControl("verify") || dedicatedControl("stop") ||
+    !!(active && (!running || data.acceptance_progress?.waiting_for_exit)));
+  const blocked=!!data.network?.blocked_reason;
+  const error=job.status==="error" && job.action==="preview";
+  const layout=[currentPage,routeName,manual,blocked,error].join("/");
+  if (advanced.dataset.layout!==layout) {
+    advanced.dataset.layout=layout;
+    advanced.open=!!manual || blocked || error || currentPage==="claude";
+    if (blocked) $("access-modes").open=true;
+  }
 }
 function renderCoverage() {
   const h=state.health||{}, a=state.assessment||{}, plan=state.plan, s=last(a.checks?.verify?.attempts).sample||{}, p=h.profile||{};
@@ -4644,7 +5625,8 @@ function renderHistory() {
   items.forEach(item=>{
     const tr=elem("tr"), action=elem("button","下载 JSON","theme");
     action.addEventListener("click",()=>downloadReport(item.name).catch(e=>feedback(e.message)));
-    [localDate(item.time),typeNames[typeOfReport(item)]||item.kind,status(item.status)].forEach(val=>tr.append(elem("td",val)));
+    const label=item.kind==="macos_desktop_execution"?"防泄漏 · "+status(item.status):status(item.status);
+    [localDate(item.time),typeNames[typeOfReport(item)]||item.kind,label].forEach(val=>tr.append(elem("td",val)));
     const td=elem("td");td.append(action);tr.append(td);tb.append(tr);
   });
 }
@@ -4673,7 +5655,7 @@ $("export-report").onclick=async()=>{
       saveBlob(new Blob([JSON.stringify(out,null,2)],{type:"application/json"}),"claude-care-summary.json");
     } else {
       const copy=document.documentElement.cloneNode(true);
-      copy.querySelectorAll("script,form,dialog,button,input,select,label,aside,[hidden],#full-detection").forEach(el=>el.remove());
+      copy.querySelectorAll("script,form,dialog,button,input,select,label,aside,[hidden],.topbar,#full-detection").forEach(el=>el.remove());
       copy.querySelectorAll("a").forEach(el=>el.removeAttribute("href"));
       const layout=copy.querySelector(".shell");if(layout) layout.className="";
       saveBlob(new Blob(["<!doctype html>\n",copy.outerHTML],{type:"text/html;charset=utf-8"}),"claude-care-"+currentPage+".html");
@@ -4722,11 +5704,13 @@ function actionAllowed(key) {
   const job=state.job||{}, ses=state.session||{}, plan=state.plan;
   if (job.status==="running") {
     const waitingExit = state.acceptance_progress?.kind==="macos_desktop_progress" && state.acceptance_progress?.waiting_for_exit===true;
-    if (!(key==="stop" && job.action==="acceptance" && ses.active && ses.owns && waitingExit)) return false;
+    const canEnd=job.action==="protect" && ses.protection?.id && ses.protection.phase!=="stopping";
+    if (!(key==="stop" && !job.stopping && ses.active && ses.owns &&
+         (canEnd || (["protect","acceptance"].includes(job.action) && waitingExit)))) return false;
   }
   if (key==="apply")return !!(plan?.id&&plan.files?.length&&!ses.active);
   if (key==="rollback")return !!(plan?.id&&plan.rollback&&plan.restore_files?.length&&!ses.active);
-  if (key==="start" || key==="acceptance")return (key!=="acceptance" || state.platform==="Darwin") && !ses.active && !dedicatedControl("verify") && !dedicatedControl("stop") && !!state.deps?.sing_box && !!plan?.id && Array.isArray(plan.files);
+  if (key==="start" || key==="acceptance" || key==="protect")return !state.network?.blocked_reason && (key==="start" || state.platform==="Darwin") && !ses.active && !dedicatedControl("verify") && !dedicatedControl("stop") && !!state.deps?.sing_box && !!plan?.id && Array.isArray(plan.files);
   if (key==="verify"||key==="stop")return !!(ses.active&&ses.owns) || (state.platform==="Windows" && dedicatedControl(key));
   if (key==="vpn_check") return !ses.active && /Darwin|macOS|Windows/i.test(state.platform||"");
   if (key==="setup")return !ses.active;
@@ -4734,25 +5718,49 @@ function actionAllowed(key) {
 }
 function syncButtons() {
   all("[data-action]").forEach(b=>{ b.disabled=!actionAllowed(b.dataset.action); });
+  all("#access-modes button, #net-reset-inline").forEach(b=>{
+    b.disabled=busy||!healthy||state.job?.status==="running"||!!state.session?.active;
+  });
   $("prompt-send").disabled=busy||!healthy||!state.job?.prompt;
   $("export-report").disabled=!healthy||(!state.health&&!state.assessment);
 }
 async function action(body) {
   if (busy) return;
+  const networkAction=body.action.startsWith("network_");
+  const response=networkAction?$("net-response"):null;
+  if(response){response.dataset.error="no";response.textContent="正在读取本机连接…";}
   busy=true;feedback("");previewError="";sendingPreview=body.action==="preview";renderPreview();syncButtons();
   try {
     await api("/api/action",body);
     await refresh(true);
-  } catch(err){ feedback(err.message); if(sendingPreview) previewError=err.message; }
+    if(response) {
+      const n=state.network||{};
+      response.textContent=!healthy?"未能读回结果，请重试。":n.error||n.blocked_reason||
+          (body.action==="network_manual"?n.manual_result:body.action==="network_select"?"已指定隧道。":
+           body.action==="network_reset"?"已恢复自动选择。":"已更新本机接入方式。");
+    }
+  } catch(err){
+    feedback(err.message);
+    if(response){response.dataset.error="yes";response.textContent=err.message;await refresh(true);}
+    if(sendingPreview) previewError=err.message;
+  }
   finally { sendingPreview=false;busy=false;renderPreview();syncButtons(); }
 }
 function activate(key) {
   if (!actionAllowed(key)) return;
   if (key==="vpn_check" && state.platform==="Windows") key="preview";
   const body={action:key};
-  if (["apply","rollback","acceptance","start","verify","stop"].includes(key)) body.confirmed=true;
-  if (key==="apply" || key==="rollback" || key==="acceptance") body.plan_id=state.plan.id;
-  if ((key==="start" || key==="acceptance") && state.plan?.files?.length) body.apply_plan_id=state.plan.id;
+  if (["apply","rollback","acceptance","protect","start","verify","stop"].includes(key)) body.confirmed=true;
+  if (key==="stop" && state.session?.protection) body.protection_id=state.session.protection.id;
+  if (key==="protect" && state.platform==="Darwin" && $("us-enabled").checked) {
+    const id=state.plan?.us_settings?.id;
+    if (!id || $("us-enabled").disabled || $("us-enabled").dataset.plan!==state.plan.id) return;
+    body.us_plan=id;
+  }
+  if (key==="apply" || key==="rollback" || key==="acceptance" || key==="protect") body.plan_id=state.plan.id;
+  if ((key==="start" || key==="acceptance" || key==="protect") && state.network?.selected?.confirmed)
+    body.network_binding=state.network.candidates.find(r=>r.kind===state.network.selected.kind)?.binding;
+  if ((key==="start" || key==="acceptance" || key==="protect") && state.plan?.files?.length) body.apply_plan_id=state.plan.id;
   action(body);
 }
 all("[data-action]").forEach(b=>b.addEventListener("click",()=>activate(b.dataset.action)));
@@ -4776,9 +5784,25 @@ async function refresh(force=false) {
     if (recovered) feedback("");
   } catch(e) {
     if(seq!==fetchSerial)return;
-    healthy=false;if(sendingPreview) previewError=e.message;syncButtons();feedback(e.message+" 页面保留上次读到的结果。");write("detection-status","本机会话未连接");
+    healthy=false;write("session-badge","连接中断");$("session-hint").textContent="连接中断，无法确认当前保护状态。请暂停使用，重新打开工作台。";$("session-badge").dataset.live="no";if(sendingPreview) previewError=e.message;syncButtons();feedback(e.message+" 页面保留上次读到的结果。");write("detection-status","本机会话未连接");
   }
 }
+$("net-scan").addEventListener("click",()=>action({action:"network_scan"}));
+$("net-reset-inline").addEventListener("click",()=>action({action:"network_reset"}));
+$("net-mode").addEventListener("change",()=>{
+  const iface=$("net-mode").value==="interface", input=$("net-input");
+  input.value="";input.maxLength=iface?80:5;input.inputMode=iface?"text":"numeric";
+  write("net-label",iface?"接口名称":"本机端口");
+  $("net-response").textContent="";
+});
+$("net-manual").addEventListener("submit",event=>{
+  event.preventDefault();
+  const mode=$("net-mode").value, value=$("net-input").value.trim();
+  if(mode!=="interface" && !/^[0-9]{1,5}$/.test(value)){
+    write("net-response","请输入本机端口号。");return;
+  }
+  action({action:"network_manual",mode,...(mode==="interface"?{interface:value}:{port:Number(value)})});
+});
 view();syncButtons();
 (async function poll() {
   await refresh();setTimeout(poll,document.hidden?3000:1000);

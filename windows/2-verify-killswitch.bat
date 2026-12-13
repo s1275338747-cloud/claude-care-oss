@@ -12,7 +12,7 @@ if not errorlevel 1 (
   set "pycmd=python"
   goto ready
 )
-"%SystemRoot%\System32\WindowsPowerShell\v1.0\powershell.exe" -NoProfile -NonInteractive -Command "Add-Type -AssemblyName System.Windows.Forms; [void][System.Windows.Forms.MessageBox]::Show('Python 3.9 or newer is required. Install it from python.org and reopen the dashboard.', 'Claude Care')"
+"%SystemRoot%\System32\WindowsPowerShell\v1.0\powershell.exe" -NoProfile -NonInteractive -Command "Add-Type -AssemblyName System.Windows.Forms; [void][System.Windows.Forms.MessageBox]::Show('Python 3.9 or newer is required. Install it from python.org and reopen the dashboard.', '万象格 Claude Care OSS')"
 exit /b 1
 :ready
 if "%~1"=="" goto dashboard

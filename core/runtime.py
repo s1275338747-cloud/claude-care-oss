@@ -859,12 +859,14 @@ def vpn_bridge(identity, *, lost=None, diagnostics=None):
 
 
 DASHBOARD_VIEWS = ("overview", "protection", "verify", "stop")
-_ADMIN_ACTIONS = ("start", "acceptance", "verify", "stop")
+_ADMIN_ACTIONS = ("start", "acceptance", "protect", "protect-us", "verify", "stop")
 _ADMIN_PROMPTS = {
-    "acceptance": "授权 Claude Care OSS 执行本次桌面隔离、十秒验收、自动停止及恢复核对",
-    "start": "授权 Claude Care OSS 管理本次 Claude 桌面隔离、断线验收和停止恢复",
-    "verify": "授权 Claude Care OSS 验证本次 Claude 会话的断线保护",
-    "stop": "授权 Claude Care OSS 停止本次 Claude 隔离并核对网络恢复",
+    "protect-us": "授权万象格 Claude Care OSS 验收并持续隔离，临时切换本机到洛杉矶时区、美国地区和英文键盘，结束时恢复",
+    "protect": "授权万象格 Claude Care OSS 验收并持续隔离。通过后打开 Claude，退出或停止保护时恢复网络",
+    "acceptance": "授权万象格 Claude Care OSS 执行本次桌面隔离、十秒验收、自动停止及恢复核对",
+    "start": "授权万象格 Claude Care OSS 管理本次 Claude 桌面隔离、断线验收和停止恢复",
+    "verify": "授权万象格 Claude Care OSS 验证本次 Claude 会话的断线保护",
+    "stop": "授权万象格 Claude Care OSS 停止本次 Claude 隔离并核对网络恢复",
 }
 _ADMIN_SCRIPT = """on run args
     set promptText to item 1 of args
@@ -879,11 +881,11 @@ end run"""
 def _gui_error(message):
     if sys.platform == "darwin":
         subprocess.run(["/usr/bin/osascript", "-e", "on run args\n"
-                        'display alert "Claude Care OSS" message (item 1 of args) as critical\n'
+                        'display alert "万象格 Claude Care OSS" message (item 1 of args) as critical\n'
                         "end run", "--", message], check=False)
     elif sys.platform == "win32":
         import ctypes
-        ctypes.windll.user32.MessageBoxW(None, message, "Claude Care OSS", 0x10)
+        ctypes.windll.user32.MessageBoxW(None, message, "万象格 Claude Care OSS", 0x10)
 
 
 def _launch_dashboard(view):
@@ -954,8 +956,8 @@ def _receive_admin_pipes(link, console_uid, *, session_control=False):
 
 def _admin_channel(socket_path, action, vpn_session, *, session_control=False):
     if (sys.platform != "darwin" or os.geteuid() != 0 or action not in _ADMIN_ACTIONS
-            or ((vpn_session or session_control) and action not in ("start", "acceptance"))
-            or (action == "acceptance" and not session_control)):
+            or ((vpn_session or session_control) and action not in ("start", "acceptance", "protect", "protect-us"))
+            or (action in ("acceptance", "protect", "protect-us") and not session_control)):
         raise ValueError("无效的系统授权请求")
     console_uid = Path("/dev/console").stat().st_uid
     addr = Path(socket_path)
@@ -977,7 +979,11 @@ def _admin_channel(socket_path, action, vpn_session, *, session_control=False):
     # Bind the existing runner's console-user check to the verified pipe owner.
     os.environ["SUDO_UID"] = str(console_uid)
     args = [sys.executable, "-I", "-B", "-u", str(ROOT / "core" / "runner.py")]
-    args.extend(("start", "--auto-acceptance") if action == "acceptance" else (action,))
+    args.extend(("start", "--auto-acceptance") if action in ("acceptance", "protect", "protect-us") else (action,))
+    if action in ("protect", "protect-us"):
+        args.append("--keep-protected")
+    if action == "protect-us":
+        args.append("--us-timezone")
     if vpn_session:
         args.append("--vpn-session")
     if control:
@@ -997,8 +1003,8 @@ def _consume_output(child):
 def native_admin_worker(action="start", *, vpn_session=False, session_control=None):
     """Expose a live privileged worker's stdin/stdout through anonymous pipes."""
     if (sys.platform != "darwin" or action not in _ADMIN_ACTIONS
-            or ((vpn_session or session_control is not None) and action not in ("start", "acceptance"))
-            or (action == "acceptance" and session_control is None)
+            or ((vpn_session or session_control is not None) and action not in ("start", "acceptance", "protect", "protect-us"))
+            or (action in ("acceptance", "protect", "protect-us") and session_control is None)
             or os.geteuid() == 0 or Path("/dev/console").stat().st_uid != os.geteuid()):
         raise ValueError("请从当前 macOS 桌面账户打开工作台")
     # Darwin sun_path is 104 bytes including the terminator; user temp paths can exceed it.

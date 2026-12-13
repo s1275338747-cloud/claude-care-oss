@@ -9,3 +9,7 @@ bin/
 .DS_Store
 __pycache__/
 *.py[cod]
+
+# 固定版本核心与临时测试产物（不入库）
+.care-download/
+.care-work/

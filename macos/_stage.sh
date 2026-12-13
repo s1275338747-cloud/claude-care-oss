@@ -4,7 +4,7 @@ export PATH="/opt/homebrew/bin:/usr/local/bin:/Library/Frameworks/Python.framewo
 cd -P "$(dirname "$0")/.."
 resolved_py=$(command -v python3 2>/dev/null || true)
 if [ -z "$resolved_py" ] || { [ "$resolved_py" = "/usr/bin/python3" ] && ! /usr/bin/xcode-select -p >/dev/null 2>&1; } || ! python3 -I -c 'import sys; sys.exit(sys.version_info < (3, 9))' >/dev/null 2>&1; then
-    /usr/bin/osascript -e 'display alert "Claude Care OSS" message "需要 Python 3.9 或更新版本。请从 python.org 安装后重新打开工作台。" as critical'
+    /usr/bin/osascript -e 'display alert "万象格 Claude Care OSS" message "需要 Python 3.9 或更新版本。请从 python.org 安装后重新打开工作台。" as critical'
     exit 1
 fi
 if [ "${1:-}" = "" ]; then

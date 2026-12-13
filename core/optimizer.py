@@ -19,9 +19,11 @@ PROXY_FIELDS = {"proxy", "proxyServer", "proxyBypassRules", "httpProxy", "httpsP
 DECODER = json.JSONDecoder()
 
 
-def targets():
+def targets(*, include_cli=False):
     home = Path.home()
-    found = {"settings": home / ".claude" / "settings.json"}
+    found = {}
+    if include_cli:
+        found["settings"] = home / ".claude" / "settings.json"
     if platform.system() == "Darwin":
         base = home / "Library" / "Application Support"
         found["desktop"] = base / "Claude" / "claude_desktop_config.json"
@@ -140,9 +142,11 @@ class Edit:
     changes: tuple
 
 
-def scan(*, report_files=False, retained_proxies=None):
+def scan(*, report_files=False, retained_proxies=None,
+         include_cli=False):
     plan = []
-    for key, path in sorted(targets().items()):
+    for key, path in sorted(
+            targets(include_cli=include_cli).items()):
         try:
             raw = read_file(path)
         except FileNotFoundError:
@@ -236,7 +240,7 @@ def history():
 
 
 def restore(directory, records):
-    allowed = targets()
+    allowed = targets(include_cli=True)
     items = []
     seen = set()
     for i, record in enumerate(records):

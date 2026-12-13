@@ -22,7 +22,7 @@ class OptimizeTests(unittest.TestCase):
         self.settings = self.root / "settings.json"
         self.backups = self.root / "backups"
         self.patch(opt, "BACKUPS", self.backups)
-        self.patch(opt, "targets", return_value={"desktop": self.desktop, "settings": self.settings})
+        self.patch(opt, "targets", return_value={"desktop": self.desktop, "desktop/fixture": self.settings})
         self.original = (b'\xef\xbb\xbf{\r\n "mcpServers":{"engine":{"env":{"HTTP_PROXY":"secret-url",'
                          b'"API_KEY":"private-token","NODE_TLS_REJECT_UNAUTHORIZED":"0"}}},'
                          b'\r\n "preferences": { "proxy": "keep" }\r\n}\r\n')
@@ -416,7 +416,8 @@ class DashboardTests(unittest.TestCase):
                 self.assertEqual(send("GET", "/api/state")[0], 403)
                 code, body = send("GET", "/")
                 self.assertEqual(code, 200)
-                self.assertIn(b'<div class="brand">Claude Care OSS</div>', body)
+                self.assertIn('<div class="brand">万象格 <span>Claude Care OSS</span></div>'.encode(), body)
+                self.assertIn('<title>万象格 Claude Care OSS · 网络环境诊断</title>'.encode(), body)
                 self.assertNotIn(b"data:image/png;base64,", body)
                 self.assertNotIn(self.model.token.encode(),body)
                 headers = {"X-Care-Token":self.model.token, "Content-Type":"application/json"}
@@ -614,13 +615,13 @@ class DashboardTests(unittest.TestCase):
         if not node:
             self.skipTest("可选的 Node.js 用于执行浏览器点击回归测试")
         html = self.runner.DASHBOARD_HTML
-        buttons = ["start", "verify", "stop", "acceptance", "apply", "rollback"]
+        buttons = ["start", "verify", "stop", "acceptance", "protect", "apply", "rollback"]
         for key in buttons:
             self.assertRegex(html, rf'<button\b[^>]*\bdata-action="{key}"')
         event_code = re.search(r"(?ms)^function activate\(key\).*?(?=^\$\(\"panel-prompt\"\))", html)
         self.assertIsNotNone(event_code)
         fixture = """
-const keys = ["start", "verify", "stop", "acceptance", "apply", "rollback"];
+const keys = ["start", "verify", "stop", "acceptance", "protect", "apply", "rollback"];
 const buttons = keys.map(action => ({ dataset: {action},
   addEventListener(event, handler) { if (event === "click") this.click = handler; }
 }));
@@ -640,15 +641,20 @@ for (const button of buttons) button.click();
 state.plan.files = [{name:"fixture.json"}];
 buttons[0].click();
 buttons.find(button=>button.dataset.action==="acceptance").click();
+buttons.find(button=>button.dataset.action==="protect").click();
+state.session={protection:{id:"run-id"}};
+buttons.find(button=>button.dataset.action==="stop").click();
 process.stdout.write(JSON.stringify(sent));
 """
         proc = subprocess.run([node, "-"], input=fixture + event_code[0] + click, text=True,
                               capture_output=True, timeout=5, check=True)
         expected = [{"action": key, "confirmed": True} for key in buttons]
-        for payload in expected[-3:]:
+        for payload in expected[-4:]:
             payload["plan_id"] = "fixture-plan"
         expected.append({"action": "start", "confirmed": True, "apply_plan_id": "fixture-plan"})
-        expected.append({"action": "acceptance", "confirmed": True, "plan_id": "fixture-plan", "apply_plan_id": "fixture-plan"})
+        for op in ("acceptance", "protect"):
+            expected.append({"action": op, "confirmed": True, "plan_id": "fixture-plan", "apply_plan_id": "fixture-plan"})
+        expected.append({"action":"stop","confirmed":True,"protection_id":"run-id"})
         self.assertEqual(json.loads(proc.stdout), expected)
 
     def test_acceptance_visibility_and_platform_concurrency_gates(self):
@@ -674,7 +680,8 @@ process.stdout.write(JSON.stringify(sent));
         html = self.runner.DASHBOARD_HTML
         dom = Buttons()
         dom.feed(html)
-        self.assertEqual(dom.parents["acceptance"], [])
+        self.assertEqual(dom.parents["protect"], [])
+        self.assertEqual(dom.parents["acceptance"], ["manual-controls"])
         for key in ("start", "verify", "stop"):
             self.assertEqual(dom.parents[key], ["manual-controls"])
         node = shutil.which("node")
@@ -687,15 +694,21 @@ const state={job:{status:"idle"},session:{},plan:{id:"approved",files:[]},deps:{
 """
         exercise = """
 state.platform="Windows";
-if(actionAllowed("acceptance") || !actionAllowed("start")) throw Error("platform");
+if(actionAllowed("acceptance") || actionAllowed("protect") || !actionAllowed("start")) throw Error("platform");
 state.platform="Darwin";
-if(!actionAllowed("acceptance")) throw Error("idle");
+if(!actionAllowed("acceptance") || !actionAllowed("protect")) throw Error("idle");
 state.job={action:"acceptance",status:"running"}; state.session={active:true,owns:true};
 if(["start","verify","stop","acceptance","apply"].some(actionAllowed)) throw Error("running");
 state.job={status:"done"};
 if(actionAllowed("acceptance")||!actionAllowed("stop")) throw Error("owned manual recovery");
 state.session={active:false};state.plan=null;
-if(actionAllowed("acceptance")) throw Error("missing plan");
+if(actionAllowed("acceptance") || actionAllowed("protect")) throw Error("missing plan");
+state.job={action:"protect",status:"running"}; state.session={active:true,owns:true};
+if(actionAllowed("stop")) throw Error("stop during verify");
+state.session.protection={phase:"ready",id:"active"};
+if(!actionAllowed("stop") || actionAllowed("verify") || actionAllowed("protect")) throw Error("live");
+state.job.stopping=true;
+if(actionAllowed("stop"))throw Error("repeated stop");
 """
         subprocess.run([node, "-"], input=setup + js + exercise, text=True, capture_output=True, timeout=5, check=True)
 
@@ -768,6 +781,54 @@ if(values()!=="PASS,正在核对恢复") throw Error("verify before restore");
 live.version="previous"; if(values().includes("PASS")) throw Error("stale progress");
 """
         subprocess.run([node, "-"], input=js+examples, text=True, capture_output=True, timeout=5, check=True)
+
+    def test_overview_separates_receipts_and_never_infers_missing_counts(self):
+        import shutil
+        import subprocess
+        node = shutil.which("node")
+        if not node:
+            self.skipTest("需要可选的 Node.js 核对总览的报告范围")
+        html = self.runner.DASHBOARD_HTML
+        js = html[html.index("function workflowResults("):html.index("function renderState()")]
+        js += html[html.index("function resultSummary("):html.index("function renderOverview(")]
+        checks = """
+const assert=require("node:assert/strict");
+const last=arr=>arr?.[arr.length-1]||{}, status=v=>v.toUpperCase(), localDate=t=>"local "+t;
+const data={version:"new",job:{action:"preview",status:"done"},assessment_scope:"history"};
+const view=()=>resultSummary(data);
+assert.deepEqual(view().rows.map(r=>r[1]),["待检测","待检测"]);
+const sample={claude_rejects:4,streams:[{capture_ok:true,drops:0,unknown:0}]};
+data.assessment={version:"old",ended_utc:"time",checks:{
+  verify:{status:"pass",attempts:[{sample}]}, stop:{status:"fail"}}};
+assert(view().history && view().title.includes("历史") && view().source.includes("old · local time"));
+assert(view().rows[1][1].includes("FAIL"));
+assert(!view().note.includes("0 次直连"));
+sample.streams[0].leaks=0;
+assert(view().note.includes("0 次直连"));
+sample.streams[0].capture_ok=false;
+assert(!view().note.includes("0 次直连"));
+data.job={action:"acceptance",status:"running"};
+for(const scope of ["current","unavailable","pending"]){
+  data.assessment_scope=scope;
+  assert(!view().history && !JSON.stringify(view()).includes("PASS") && !view().note);
+}
+data.acceptance_progress={kind:"macos_desktop_progress",workflow:"one_click",version:"new",
+  window_closed:true,checks:{verify:{status:"pass"},stop:{status:"incomplete"}}};
+assert.deepEqual(view().rows.map(r=>r[1]),["PASS","正在核对恢复"]);
+data.job.status="done"; data.assessment_scope="current";
+data.assessment={version:"new",checks:{verify:{status:"fail"},stop:{status:"pass"}}};
+assert.deepEqual(view().rows.map(r=>r[1]),["FAIL","PASS"]);
+assert(!view().history && !view().note);
+data.platform="Windows";
+data.job={action:"verify",status:"done",text:["PASS — sampled"]};
+assert.deepEqual(view().rows,[["防泄漏","PASS"]]);
+data.job={action:"stop",status:"done",text:["stopped"]};
+assert.deepEqual(view().rows,[["网络恢复","未确认"]]);
+data.job={action:"stop",status:"error",text:["PASS — unrelated"]};
+assert.deepEqual(view().rows,[["网络恢复","未通过"]]);
+"""
+        subprocess.run([node, "-"], input=js + checks, text=True, capture_output=True,
+                       timeout=5, check=True)
 
     def test_deep_link_waits_for_ready_control_and_revisits_without_stealing_focus(self):
         import shutil
@@ -902,6 +963,8 @@ if(visited.join()!=="session-acceptance,session-acceptance,session-start,top")th
         self.assertIn(["普通用户复测", "PASS · 123 ms"], failed["arms"])
         self.assertIn(["管理员核验", "原 VPN 代理", "通过原 VPN 加密解析", "等待结果", "3000 ms"], failed["layers"])
         self.assertEqual(history["label"], stale["label"])
+        self.assertTrue(history["verdict"].startswith("历史"))
+        self.assertTrue(stale["verdict"].startswith("历史"))
         self.assertTrue(stale["condition"].startswith("历史"))
         self.assertFalse(pending["arms"])
         self.assertEqual(pending["condition"], "待本轮报告")
@@ -1652,3 +1715,311 @@ class VPNStartupChecks(unittest.TestCase):
         readback.assert_not_called()
         restored.assert_not_called()
         self.diag.assert_called_once_with("cleanup", "restore_unconfirmed")
+
+
+class DesktopScopeV2Tests(unittest.TestCase):
+
+    def test_default_scan_excludes_cli(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            home = Path(tmp).resolve()
+            cli = home / ".claude" / "settings.json"
+            desktop = (
+                home / "Library" / "Application Support"
+                / "Claude" / "claude_desktop_config.json"
+            )
+
+            cli.parent.mkdir(parents=True)
+            desktop.parent.mkdir(parents=True)
+
+            raw = b'{"env":{"NODE_TLS_REJECT_UNAUTHORIZED":"0"}}'
+            cli.write_bytes(raw)
+            desktop.write_bytes(raw)
+
+            with patch.object(opt.Path, "home", return_value=home),                  patch.object(opt.platform, "system", return_value="Darwin"):
+
+                self.assertNotIn("settings", opt.targets())
+                self.assertIn("settings", opt.targets(include_cli=True))
+
+                with patch.object(opt, "read_file",
+                                  wraps=opt.read_file) as read:
+                    plan = opt.scan()
+                    self.assertEqual(
+                        [edit.key for edit in plan], ["desktop"]
+                    )
+                    self.assertNotIn(
+                        cli, [call.args[0] for call in read.call_args_list]
+                    )
+
+                explicit = opt.scan(include_cli=True)
+                self.assertEqual(
+                    {edit.key for edit in explicit},
+                    {"desktop", "settings"}
+                )
+
+                self.assertEqual(cli.read_bytes(), raw)
+                self.assertEqual(desktop.read_bytes(), raw)
+
+
+class DesktopScopeTransactionTests(unittest.TestCase):
+    """T05 补充验收：默认作用域隔离与旧版 CLI 事务的授权回滚。"""
+
+    def setUp(self):
+        temp = tempfile.TemporaryDirectory()
+        self.addCleanup(temp.cleanup)
+        root = Path(temp.name).resolve()
+        self.home = root / "home"
+        self.home.mkdir()
+        self.cli = self.home / ".claude" / "settings.json"
+        self.desktop = (
+            self.home / "Library" / "Application Support"
+            / "Claude" / "claude_desktop_config.json"
+        )
+        self.cli.parent.mkdir(parents=True)
+        self.desktop.parent.mkdir(parents=True)
+        self.raw = b'{"env":{"NODE_TLS_REJECT_UNAUTHORIZED":"0"}}'
+        self.fixed = b'{"env":{}}'
+        self.cli.write_bytes(self.raw)
+        self.desktop.write_bytes(self.raw)
+        self.backups = root / "backups"
+        for change in (patch.object(opt, "BACKUPS", self.backups),
+                       patch.object(opt.Path, "home", return_value=self.home),
+                       patch.object(opt.platform, "system", return_value="Darwin")):
+            change.start()
+            self.addCleanup(change.stop)
+
+    def legacy_transaction(self, attempted=(True, True), state="applied"):
+        """构造旧版本记录的 CLI + Desktop 双文件事务，模拟升级前遗留备份。"""
+        directory = self.backups / "txn-20260101T000000000000Z-fixture01"
+        directory.mkdir(parents=True)
+        records = []
+        for index, (key, path) in enumerate((("settings", self.cli), ("desktop", self.desktop))):
+            (directory / f"{index:03d}.original").write_bytes(self.raw)
+            records.append({"key": key, "path": str(path), "before": opt.digest(self.raw),
+                            "after": opt.digest(self.fixed), "attempted": attempted[index]})
+        opt.save_state(directory, records, state)
+        # 事务已写入后的现场：两个文件都处于变更后状态。
+        self.cli.write_bytes(self.fixed)
+        self.desktop.write_bytes(self.fixed)
+        return directory, records
+
+    def test_default_optimize_never_touches_cli_configuration(self):
+        with patch("builtins.input", return_value="YES"):
+            self.assertEqual(opt.optimize(), 0)
+        self.assertEqual(self.desktop.read_bytes(), self.fixed)
+        self.assertEqual(self.cli.read_bytes(), self.raw)
+        manifest = next(opt.history())[1]
+        self.assertEqual([record["key"] for record in manifest["files"]], ["desktop"])
+        self.assertEqual(manifest["files"][0]["path"], str(self.desktop))
+
+    def test_explicit_internal_scan_reports_cli_without_writing(self):
+        plan = opt.scan(include_cli=True)
+        self.assertEqual({edit.key for edit in plan}, {"settings", "desktop"})
+        self.assertFalse(self.backups.exists())
+        self.assertEqual(self.cli.read_bytes(), self.raw)
+        self.assertEqual(self.desktop.read_bytes(), self.raw)
+
+    def test_dashboard_default_preview_hides_cli_configuration(self):
+        import runner
+        model = runner.DashboardState()
+        with patch.object(runner, "ROOT", self.home), \
+                patch.object(runner.runtime, "mac_connection_overview",
+                             return_value={"state": "tunnel_sampled", "message": "fixture"}):
+            with patch.object(runner.runtime, "discover_nodes", return_value=([], [])):
+                with patch.object(runner, "existing_node", return_value=(None, None)):
+                    model.preview()
+        plan = model.state()["plan"]
+        self.assertEqual(plan["scanned"], ["claude_desktop_config.json"])
+        self.assertEqual([item["name"] for item in plan["files"]],
+                         ["claude_desktop_config.json"])
+        self.assertNotIn("settings.json", json.dumps(plan))
+        self.assertEqual(self.cli.read_bytes(), self.raw)
+
+    def test_legacy_cli_transaction_rollback_remains_authorized(self):
+        self.legacy_transaction()
+        self.assertEqual(opt.rollback(), 0)
+        self.assertEqual(self.cli.read_bytes(), self.raw)
+        self.assertEqual(self.desktop.read_bytes(), self.raw)
+        self.assertEqual(next(opt.history())[1]["state"], "restored")
+
+    def test_legacy_cli_unclaimed_target_is_not_overwritten(self):
+        # 崩溃中断的现场是写前声明态 applying：被认领的 CLI 文件可恢复，
+        # 另一目标若外部已改动则不覆盖。
+        _, records = self.legacy_transaction(attempted=(True, False), state="applying")
+        external = b'{"external":"kept"}'
+        self.desktop.write_bytes(external)
+        self.assertEqual(opt.rollback(), 0)
+        self.assertEqual(self.cli.read_bytes(), self.raw)
+        self.assertEqual(self.desktop.read_bytes(), external)
+        self.assertEqual([record["attempted"] for record in next(opt.history())[1]["files"]],
+                         [True, False])
+
+    def test_legacy_cli_external_edit_stops_restore_without_partial_write(self):
+        self.legacy_transaction()
+        external = b'{"external":"newer"}'
+        self.cli.write_bytes(external)
+        with self.assertRaisesRegex(ValueError, "其他操作"):
+            opt.rollback()
+        self.assertEqual(self.cli.read_bytes(), external)
+        self.assertEqual(self.desktop.read_bytes(), self.fixed)
+
+
+class ProtectionStatusTests(unittest.TestCase):
+    """T08：实时保护状态与历史验收结论必须分离。"""
+
+    def setUp(self):
+        import runner
+        self.runner = runner
+
+    def status(self, **kwargs):
+        return self.runner.protection_status(**kwargs)
+
+    def receipt(self, verify="pass", stop="pass", **extra):
+        return {"version": "fixture", "ended_utc": "2026-12-01T10:00:00Z",
+                "checks": {"verify": {"status": verify}, "stop": {"status": stop}}, **extra}
+
+    def scanned(self, files=()):
+        return {"files": list(files), "scanned": ["claude_desktop_config.json"],
+                "completed_at_utc": "2026-12-01T09:00:00Z"}
+
+    def test_no_session_with_history_pass_stays_unverified(self):
+        value = self.status(plan=self.scanned(), receipt=self.receipt(), scope="history",
+                            session={"owns": False, "active": False, "supervisor": False})
+        self.assertEqual(value["acceptance"], {"scope": "history", "status": "pass",
+                                               "mode": "simulated_reject_window",
+                                               "ended_at_utc": "2026-12-01T10:00:00Z"})
+        self.assertEqual(value["config_check"]["status"], "passed")
+        self.assertEqual(value["runtime"]["ownership"], "none")
+        self.assertEqual(value["runtime"]["supervisor"], "none")
+        self.assertEqual(value["application"]["status"], "unverified")
+        self.assertEqual(value["overall"]["level"], "unverified")
+        self.assertEqual(value["overall"]["history_acceptance"], "pass")
+
+    def test_current_window_pass_and_recovery_do_not_outlive_the_session(self):
+        value = self.status(plan=self.scanned(), receipt=self.receipt(), scope="current",
+                            session={"owns": False, "active": False, "supervisor": False})
+        self.assertEqual(value["acceptance"]["scope"], "current")
+        self.assertEqual(value["acceptance"]["status"], "pass")
+        self.assertEqual(value["recovery"]["status"], "pass")
+        self.assertEqual(value["recovery"]["checked_at_utc"], "2026-12-01T10:00:00Z")
+        self.assertEqual(value["runtime"]["ownership"], "none")
+        self.assertEqual(value["overall"]["level"], "unverified")
+
+    def test_supervisor_alive_does_not_claim_proxy_core(self):
+        value = self.status(session={"owns": True, "active": True, "supervisor": True}, scope="current")
+        self.assertEqual(value["runtime"]["ownership"], "workbench")
+        self.assertEqual(value["runtime"]["supervisor"], "running")
+        for key in ("proxy_core", "listener", "vpn"):
+            self.assertEqual(value["runtime"][key], "unknown", key)
+        self.assertEqual(value["overall"]["level"], "unverified")
+
+    def test_exited_supervisor_is_reported_not_assumed(self):
+        held = self.status(session={"owns": True, "active": True, "supervisor": False})
+        self.assertEqual(held["runtime"]["supervisor"], "unconfirmed")
+        stopped = self.status(session={"owns": False, "active": False, "supervisor": False})
+        self.assertEqual(stopped["runtime"]["supervisor"], "none")
+
+    def test_windows_start_confirmation_is_not_application_coverage(self):
+        receipt = {"version": "fixture", "test_application": "closed_owned",
+                   "platform": "Windows", "checks": {}, "ended_at_utc": "2026-12-01T10:00:00Z"}
+        value = self.status(receipt=receipt, scope="current",
+                            session={"owns": False, "active": True, "supervisor": False})
+        self.assertEqual(value["application"], {"status": "unverified", "coverage": "unknown",
+                                                "evidence": "start_receipt_only"})
+        self.assertEqual(value["runtime"]["proxy_core"], "unknown")
+        self.assertEqual(value["acceptance"]["status"], "unobserved")
+        self.assertEqual(value["overall"]["level"], "unverified")
+
+    def test_missing_application_path_evidence_is_unverified(self):
+        value = self.status(plan=self.scanned(), scope="current",
+                            session={"owns": True, "active": True, "supervisor": True})
+        self.assertEqual(value["application"]["status"], "unverified")
+        self.assertEqual(value["application"]["coverage"], "unknown")
+        self.assertEqual(value["application"]["evidence"], "none")
+        self.assertNotIn("pass", json.dumps(value["application"]))
+
+    def test_missing_timestamps_are_not_inferred(self):
+        value = self.status(plan={"files": [], "scanned": []},
+                            receipt={"checks": {"verify": {"status": "pass"}}})
+        self.assertIsNone(value["config_check"]["checked_at_utc"])
+        self.assertIsNone(value["acceptance"]["ended_at_utc"])
+        self.assertIsNone(value["recovery"]["checked_at_utc"])
+        self.assertEqual(value["acceptance"]["scope"], "history")
+
+    def test_history_pass_cannot_override_conflicting_realtime_state(self):
+        value = self.status(plan=self.scanned(files=[{"name": "claude_desktop_config.json"}]),
+                            receipt=self.receipt(), scope="history",
+                            session={"owns": True, "active": True, "supervisor": True})
+        self.assertEqual(value["config_check"]["status"], "changes_pending")
+        self.assertEqual(value["config_check"]["pending_files"], 1)
+        self.assertEqual(value["acceptance"]["status"], "pass")
+        self.assertEqual(value["runtime"]["supervisor"], "running")
+        for dimension in ("proxy_core", "listener", "vpn"):
+            self.assertEqual(value["runtime"][dimension], "unknown", dimension)
+        self.assertEqual(value["overall"]["level"], "unverified")
+
+    def test_core_anomaly_does_not_inherit_previous_pass(self):
+        value = self.status(receipt=self.receipt(verify="pass", stop="fail",
+                                                 failure_cause="proxy_exited"),
+                            scope="current", session={"owns": True, "active": True, "supervisor": False})
+        self.assertEqual(value["acceptance"]["status"], "pass")
+        self.assertEqual(value["recovery"]["status"], "fail")
+        self.assertEqual(value["failure_policy"], {"status": "unverified", "core_crash": "unverified",
+                                                  "vpn_disconnect": "unverified"})
+        self.assertEqual(value["overall"]["level"], "unverified")
+
+    def test_dashboard_state_carries_independent_protection_status(self):
+        import runner
+        model = runner.DashboardState()
+        model.reports = lambda: (None, self.receipt(), [])
+        with patch.object(runner.platform, "system", return_value="Darwin"), \
+                patch.object(runner.runtime, "find_sing_box", return_value=None):
+            state = model.state()
+        self.assertEqual(state["session"],
+                         {"owns": False, "active": False, "supervisor": False,
+                          "engine": "tun", "adapter_kind": "tunnel"})
+        # 新引擎必须保持非默认：未显式切换时仍报告旧 TUN。
+        self.assertEqual(state["protection_status"]["runtime"]["engine"], "tun")
+        self.assertEqual(state["protection_status"]["acceptance"]["scope"], "history")
+        self.assertEqual(state["protection_status"]["overall"]["level"], "unverified")
+
+    def test_dashboard_renders_six_dimensions_without_greening_history(self):
+        import shutil
+        import subprocess
+        html = self.runner.DASHBOARD_HTML
+        for anchor in ("ps-config", "ps-runtime", "ps-application", "ps-acceptance",
+                       "ps-failure", "ps-recovery", "ps-overall"):
+            self.assertEqual(html.count('id="' + anchor + '"'), 1, anchor)
+        for heading in ("配置检查", "当前会话与核心", "Claude 应用网络路径",
+                        "最近模拟断线验收", "真实故障保护", "网络恢复记录"):
+            self.assertIn("<h3>" + heading + "</h3>", html, heading)
+        self.assertNotIn('metric("Claude 断线验收"', html)
+        self.assertIn("本轮测试已经结束。", html)
+        node = shutil.which("node")
+        if not node:
+            self.skipTest("需要可选的 Node.js 校验状态面渲染")
+        js = html[html.index("function renderProtection()"):html.index("function renderJob()")]
+        fixture = """
+const rows={}, text={};
+const kv=(id,data)=>{rows[id]=data;};
+const write=(id,value)=>{text[id]=value;};
+const display=value=>value==null?"":String(value);
+const localDate=value=>"时间:"+value;
+const state={protection_status:%s};
+"""
+        scenario = """
+renderProtection();
+if(!text["ps-overall"].startsWith("当前保护等级：未验证")) throw Error("level overstated");
+if(!text["ps-overall"].includes("仅代表当时窗口")) throw Error("history pass not qualified");
+if(rows["ps-application"][0][1]!=="未验证") throw Error("application overstated");
+if(rows["ps-runtime"][2][1]!=="未知") throw Error("proxy core invented");
+process.stdout.write(JSON.stringify([text["ps-overall"],rows["ps-acceptance"],rows["ps-recovery"]]));
+"""
+        value = self.status(receipt=self.receipt(), scope="history",
+                            session={"owns": False, "active": False, "supervisor": False})
+        proc = subprocess.run([node, "-"], input=fixture % json.dumps(value) + js + scenario,
+                              text=True, capture_output=True, timeout=5, check=True)
+        overall, acceptance, recovery = json.loads(proc.stdout)
+        self.assertIn("未验证", overall)
+        self.assertEqual(acceptance[0][1], "历史")
+        self.assertEqual(recovery[0][1], "PASS")
+        self.assertEqual(recovery[1][1], "历史")

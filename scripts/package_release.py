@@ -23,7 +23,7 @@ ALLOWED_SUBDIRS = {
     "scripts": (".py",),
 }
 FORBIDDEN_NAMES = {"nodes.json", ".DS_Store"}
-FORBIDDEN_PARTS = {".git", "__pycache__", "logs", "backups", "bin"}
+FORBIDDEN_PARTS = {".git", "__pycache__", "logs", "backups", "bin", ".care-work", ".care-download"}
 FIXED_DATE_TIME = (2026, 12, 7, 0, 0, 0)
 
 
@@ -64,9 +64,9 @@ def collect_release_files(root: Path = ROOT) -> list[Path]:
         if not base.is_dir():
             continue
         for item in sorted(base.rglob("*")):
-            if item.is_symlink() and not any(part in FORBIDDEN_PARTS for part in item.parts):
+            if item.is_symlink() and not any(part in FORBIDDEN_PARTS for part in item.relative_to(root).parts):
                 raise ValueError(f"打包源包含符号链接，已拒绝：{item.relative_to(root).as_posix()}")
-            if any(part in FORBIDDEN_PARTS for part in item.parts) or item.name in FORBIDDEN_NAMES:
+            if any(part in FORBIDDEN_PARTS for part in item.relative_to(root).parts) or item.name in FORBIDDEN_NAMES:
                 continue
             if not item.is_dir():
                 _ensure_safe_regular_file(root, item)
@@ -154,8 +154,15 @@ def verify_archive(zip_path: Path, *, require_macos_exec: bool = False,
             if raw_name.startswith(("/", "\\")) or "\\" in raw_name or ":" in raw_name:
                 raise ValueError(f"压缩包包含危险路径：{raw_name}")
             parts = raw_name.split("/")
+            if len(parts) < 2 or parts[0] != "claude-care-oss":
+                raise ValueError("压缩包根目录不正确")
             if any(p in ("", ".", "..") or p in FORBIDDEN_PARTS for p in parts) or parts[-1] in FORBIDDEN_NAMES:
                 raise ValueError(f"压缩包包含未清理或越界路径：{raw_name}")
+            content = zf.read(info)
+            if re.search(rb"(?:/(?:Users|home)/[^/\s]+/|[A-Za-z]:[\\/]Users[\\/][^/\\]+[\\/])", content):
+                raise ValueError(f"压缩包包含本机用户路径：{raw_name}")
+            if re.search(rb"-----BEGIN (?:OPENSSH |RSA |EC )?PRIVATE KEY-----|github_pat_[a-zA-Z0-9_]{25,}", content):
+                raise ValueError(f"压缩包包含疑似凭据：{raw_name}")
             mode = info.external_attr >> 16
             if stat.S_ISLNK(mode):
                 raise ValueError(f"压缩包包含符号链接：{raw_name}")
